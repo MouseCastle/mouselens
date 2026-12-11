@@ -44,7 +44,20 @@ npm run serve
 npm run serve:cuda
 ```
 
-### Testing in VS Code
+### Installing as a Standalone VS Code Extension (`.vsix`)
+```bash
+# Build self-contained .vsix (embeds runtime/core & runtime/viz, zero dependencies)
+npm run package:vsix
+
+# Install into your local VS Code
+code --install-extension dist/mouselens-vscode-<version>.vsix
+```
+
+- Works even when VS Code is launched normally (outside a VS Developer Command Prompt): MSVC `cl.exe` is auto-discovered via `PATH` or `vswhere.exe` + `vcvars64.bat`, and CUDA `nvcc` via `PATH` / `CUDA_PATH`.
+- Shortcut: `Ctrl+Alt+M` (`Cmd+Alt+M`) or the ⚡ button in the editor title bar compiles the active `.cpp`/`.cu` file.
+- Settings: `mouselens.defaultCpuProfile`, `mouselens.cudaArch`, `mouselens.msvcPath`, `mouselens.nvccPath`, `mouselens.autoCompileOnSave`.
+
+### Testing in VS Code Dev Mode (`F5`)
 Open `packages/vscode` in VS Code and press `F5` (Run Extension Development Host), then open any file under `examples/`:
 - Edit any C/C++ `for` loop or CUDA `__global__` kernel → inline badge updates in **0 ms** (`PRE · ... · compile`) with neutral `?` width until compiled.
 - Hover any loop or kernel → animated SVG tooltip with 3-axis hardware peak baseline gauges (`Cache/SIMD/Clean-Roof` or `Mem-Bank/Warp/Roof`) + `[⚡ Compile]` link.

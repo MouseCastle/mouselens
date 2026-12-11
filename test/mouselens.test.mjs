@@ -1,12 +1,18 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
+import { execFileSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { describe, it } from 'node:test';
-import { fileURLToPath } from 'node:url';
-import { analyzePre, analyzePost, hasNvcc, IR_SCHEMA_VERSION } from '../packages/core/index.mjs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { analyzePre, analyzePost, hasMsvc, resolveMsvcToolchain, hasNvcc, IR_SCHEMA_VERSION } from '../packages/core/index.mjs';
 import { renderHoverSvg, renderHoverSvgDataUri } from '../packages/viz/micro-svg.mjs';
 import { startServer } from '../packages/cli/mouselens.mjs';
+import { buildVsix } from '../scripts/package-vsix.mjs';
+
+const require = createRequire(import.meta.url);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -286,14 +292,65 @@ describe('mouselens CLI server & VS Code extension bundle integrity', () => {
     }
   });
 
-  it('validates VS Code extension manifest (C/C++/CUDA) and extension.js syntax', () => {
+  it('validates VS Code extension manifest (C/C++/CUDA), dev runtime resolution, and extension.js syntax', () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'packages', 'vscode', 'package.json'), 'utf8'));
     assert.equal(pkg.main, './src/extension.js');
+    assert.equal(pkg.icon, 'media/icon.png');
     assert.ok(pkg.activationEvents.includes('onLanguage:cuda-cpp'));
     assert.ok(pkg.contributes.commands.some(c => c.command === 'mouselens.compileCurrent'));
+    assert.ok(pkg.contributes.configuration.properties['mouselens.cudaArch']);
     assert.ok(pkg.contributes.views['mouselens-container'].some(v => v.id === 'mouselens.scopeView'));
 
-    const extSrc = fs.readFileSync(path.join(ROOT, 'packages', 'vscode', 'src', 'extension.js'), 'utf8');
+    const extPath = path.join(ROOT, 'packages', 'vscode', 'src', 'extension.js');
+    const extSrc = fs.readFileSync(extPath, 'utf8');
     new vm.Script(extSrc);
+
+    const extMod = require(extPath);
+    const devRuntime = extMod.resolveRuntimePaths(path.dirname(extPath));
+    assert.equal(devRuntime.mode, 'dev');
+    assert.ok(fs.existsSync(devRuntime.corePath));
+    assert.ok(fs.existsSync(devRuntime.svgPath));
+    assert.ok(fs.existsSync(devRuntime.vizJsPath));
+  });
+
+  it('builds a self-contained .vsix that unpacks and executes in complete isolation (zero ../../ escapes)', async () => {
+    assert.equal(hasMsvc(), true);
+    const tc = resolveMsvcToolchain();
+    assert.ok(tc.version);
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mouselens-vsix-test-'));
+    const vsixPath = path.join(tmpDir, 'mouselens-test.vsix');
+    const unpackDir = path.join(tmpDir, 'unpacked');
+    try {
+      const info = buildVsix({ outPath: vsixPath });
+      assert.ok(fs.existsSync(vsixPath));
+      assert.ok(info.files.includes('[Content_Types].xml'));
+      assert.ok(info.files.includes('extension.vsixmanifest'));
+      assert.ok(info.files.includes('extension/runtime/core/index.mjs'));
+      assert.ok(info.files.includes('extension/runtime/viz/micro-scope.js'));
+
+      // Extract with OS ZipFile to verify standard OPC/PKZIP CRC-32 compliance
+      execFileSync('powershell', [
+        '-NoProfile', '-Command',
+        `Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('${vsixPath.replace(/'/g, "''")}', '${unpackDir.replace(/'/g, "''")}')`
+      ], { stdio: ['ignore', 'pipe', 'pipe'] });
+
+      const isolatedExtPath = path.join(unpackDir, 'extension', 'src', 'extension.js');
+      assert.ok(fs.existsSync(isolatedExtPath));
+      const isolatedMod = require(isolatedExtPath);
+      const rt = isolatedMod.resolveRuntimePaths(path.dirname(isolatedExtPath));
+      assert.equal(rt.mode, 'packaged');
+      assert.ok(rt.corePath.startsWith(unpackDir), 'Packaged core must resolve inside unpacked extension directory');
+
+      // Import and run PRE + SVG directly from isolated extracted VSIX runtime
+      const isoCore = await import(pathToFileURL(rt.corePath).href);
+      const isoSvg = await import(pathToFileURL(rt.svgPath).href);
+      const pre = isoCore.analyzePre('void f(float* __restrict a){ for(int i=0;i<16;++i) a[i] += 1.0f; }', { fileName: 'iso.cpp' });
+      assert.equal(pre.loops.length, 1);
+      const svg = isoSvg.renderHoverSvg({ pre: pre.loops[0].preCompile, post: null, dirty: true });
+      assert.match(svg, /^<svg\b/);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

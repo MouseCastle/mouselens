@@ -1,23 +1,153 @@
 /**
  * mouselens · MSVC Post-Compile Adapter (`cl.exe /O2 /arch:AVX2 /Qvec-report:2 /FAs`)
- * Maps each loop by exact source line number (`; Line N :` in .asm & `(N) : info C5001/C5002`)
- * and derives strictly mechanical bottleneck metrics from emitted x86-64/AVX2 instructions.
+ * - Auto-discovers MSVC via PATH, explicit `compilerPath`, or Windows `vswhere.exe` + `vcvars64.bat`
+ *   so installed VS Code `.vsix` works even when launched outside a Developer Command Prompt.
+ * - Maps each loop by exact source line number and derives strictly mechanical bottleneck metrics.
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { computeMemUtil } from '../ir.mjs';
+
+let cachedMsvcEnv = null;
+let cachedMsvcBin = null;
+let cachedMsvcVersion = null;
+
+function findVsInstallViaVswhere() {
+  if (process.platform !== 'win32') return null;
+  const vswhere = path.join(
+    process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)',
+    'Microsoft Visual Studio', 'Installer', 'vswhere.exe'
+  );
+  if (!fs.existsSync(vswhere)) return null;
+  const res = spawnSync(
+    vswhere,
+    ['-latest', '-products', '*', '-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-property', 'installationPath'],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
+  );
+  const installDir = (res.stdout || '').trim().split(/\r?\n/)[0];
+  return installDir && fs.existsSync(installDir) ? installDir : null;
+}
+
+function captureVcvars64Env(vsInstallDir) {
+  const vcvars = path.join(vsInstallDir, 'VC', 'Auxiliary', 'Build', 'vcvars64.bat');
+  if (!fs.existsSync(vcvars)) return null;
+  const res = spawnSync(
+    'cmd.exe',
+    ['/d', '/s', '/c', `"call "${vcvars}" >nul 2>&1 && set"`],
+    { encoding: 'utf8', windowsVerbatimArguments: true, stdio: ['ignore', 'pipe', 'pipe'] }
+  );
+  if (res.status !== 0 || !res.stdout) return null;
+  const env = { ...process.env };
+  for (const line of res.stdout.split(/\r?\n/)) {
+    const idx = line.indexOf('=');
+    if (idx > 0) env[line.slice(0, idx)] = line.slice(idx + 1);
+  }
+  return env;
+}
+
+function findClExeInVsInstall(vsInstallDir) {
+  const msvcRoot = path.join(vsInstallDir, 'VC', 'Tools', 'MSVC');
+  if (!fs.existsSync(msvcRoot)) return null;
+  const vers = fs.readdirSync(msvcRoot).sort().reverse();
+  for (const v of vers) {
+    const candidate = path.join(msvcRoot, v, 'bin', 'Hostx64', 'x64', 'cl.exe');
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+function probeClVersion(bin, env) {
+  const res = spawnSync(bin, [], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  if (res.error) return null;
+  const text = `${res.stderr || ''}\n${res.stdout || ''}`;
+  // Locale-agnostic match (works across English "Version", Korean "버전", Japanese, etc.)
+  const m = text.match(/\b(\d{2}\.\d+(?:\.\d+)?)\b/);
+  if (m) return m[1];
+  return /Microsoft/i.test(text) ? 'cl' : null;
+}
+
+export function resolveMsvcToolchain(explicitPath = '') {
+  if (explicitPath && fs.existsSync(explicitPath)) {
+    const binDir = path.dirname(explicitPath);
+    const env = { ...process.env, PATH: `${binDir}${path.delimiter}${process.env.PATH || ''}` };
+    const ver = probeClVersion(explicitPath, env);
+    return { bin: explicitPath, binDir, env, version: ver || 'cl' };
+  }
+
+  if (cachedMsvcBin && cachedMsvcEnv) {
+    return {
+      bin: cachedMsvcBin,
+      binDir: path.isAbsolute(cachedMsvcBin) ? path.dirname(cachedMsvcBin) : null,
+      env: cachedMsvcEnv,
+      version: cachedMsvcVersion || 'cl'
+    };
+  }
+
+  // Fast path: `cl` already on PATH (Developer Prompt or user-configured PATH)
+  const directVer = probeClVersion('cl', process.env);
+  if (directVer) {
+    // Also locate absolute cl.exe path via `where cl` for CUDA `-ccbin` if needed
+    let resolvedBin = 'cl';
+    if (process.platform === 'win32') {
+      const w = spawnSync('where', ['cl'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+      const first = (w.stdout || '').trim().split(/\r?\n/)[0];
+      if (first && fs.existsSync(first)) resolvedBin = first;
+    }
+    cachedMsvcBin = resolvedBin;
+    cachedMsvcEnv = process.env;
+    cachedMsvcVersion = directVer;
+    return {
+      bin: resolvedBin,
+      binDir: path.isAbsolute(resolvedBin) ? path.dirname(resolvedBin) : null,
+      env: process.env,
+      version: directVer
+    };
+  }
+
+  // Fallback: locate Visual Studio Build Tools via vswhere.exe + vcvars64.bat
+  const vsDir = findVsInstallViaVswhere();
+  if (vsDir) {
+    const vcEnv = captureVcvars64Env(vsDir);
+    const clBin = findClExeInVsInstall(vsDir) || 'cl';
+    const env = vcEnv || (path.isAbsolute(clBin)
+      ? { ...process.env, PATH: `${path.dirname(clBin)}${path.delimiter}${process.env.PATH || ''}` }
+      : process.env);
+    const ver = probeClVersion(clBin, env);
+    if (ver) {
+      cachedMsvcBin = clBin;
+      cachedMsvcEnv = env;
+      cachedMsvcVersion = ver;
+      return {
+        bin: clBin,
+        binDir: path.isAbsolute(clBin) ? path.dirname(clBin) : null,
+        env,
+        version: ver
+      };
+    }
+  }
+
+  throw new Error(
+    'MSVC cl.exe not found. Install Visual Studio C++ Build Tools or set "mouselens.msvcPath" in VS Code settings.'
+  );
+}
+
+export function hasMsvc(explicitPath = '') {
+  try {
+    resolveMsvcToolchain(explicitPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function parseProcLoopsByLine(procText) {
   const lines = procText.split(/\r?\n/);
 
-  // Count runtime pointer-overlap guard branches before first hot loop
   const firstLoopIdx = lines.findIndex(l => /^\$LL\d+@/.test(l.trim()));
   const preLoopLines = firstLoopIdx > 0 ? lines.slice(0, firstLoopIdx) : [];
   const totalProcGuardBranches = preLoopLines.filter(l => /\b(?:ja|jae)\b/.test(l)).length;
 
-  // Walk the PROC tracking current `; <lineNo> : ...` source line annotations
-  // and collecting every `$LL...@...` hot loop block with the source lines it covers.
   const asmLoops = [];
   let curSrcLine = null;
 
@@ -37,7 +167,6 @@ function parseProcLoopsByLine(procText) {
     const srcLinesCovered = new Set();
     if (curSrcLine !== null) srcLinesCovered.add(curSrcLine);
 
-    // Count guard branches immediately preceding this specific loop (within 25 lines)
     const lookback = lines.slice(Math.max(0, i - 25), i);
     const localGuards = lookback.filter(l => /\b(?:ja|jae)\b/.test(l)).length;
 
@@ -57,13 +186,11 @@ function parseProcLoopsByLine(procText) {
       if (loopBody.length >= 60) break;
     }
 
-    // Inspect instructions inside this loop block
     const hasYmm = loopBody.some(l => /\bymm\d+\b/i.test(l));
     const hasPackedXmm = !hasYmm && loopBody.some(l => /\bv?(?:add|mul|sub|max|min|fmadd|movu)ps\s+xmm/i.test(l));
     const regBits = hasYmm ? 256 : (hasPackedXmm ? 128 : 32);
     const lanes = regBits / 32;
 
-    // Mechanical instruction counters for bottleneck derivation
     let vecFlops = 0;
     let scalarFlops = 0;
     let memTouchOps = 0;
@@ -91,7 +218,6 @@ function parseProcLoopsByLine(procText) {
       if (/\b(?:YMMWORD|XMMWORD|DWORD|QWORD)\s+PTR\b/i.test(ln) && !/\[rsp\b/i.test(ln)) memTouchOps++;
     }
 
-    // Detect serial scalar dependency chain (`vaddss xmm0, xmm0` / `vaddss xmm1, xmm0`)
     let depChain = 0;
     let prevDst = null;
     for (const ln of loopBody) {
@@ -114,7 +240,6 @@ function parseProcLoopsByLine(procText) {
     const stepBytes = elemsPerIter > 0 ? Math.round(bytesPerIter / elemsPerIter) : 4;
     const unroll = Math.max(1, Math.round(elemsPerIter / lanes));
 
-    // Check immediate post-loop epilogue for horizontal reduction (`vhaddps`/`vextractf128`)
     const epilogueLines = lines
       .slice(j, Math.min(lines.length, j + 16))
       .map(l => l.trim())
@@ -148,7 +273,8 @@ function parseProcLoopsByLine(procText) {
   return { asmLoops, totalProcGuardBranches };
 }
 
-export function compileWithMsvc(srcFile, workDir, profileName, extraFlags = []) {
+export function compileWithMsvc(srcFile, workDir, profileName, extraFlags = [], { msvcPath = '' } = {}) {
+  const tc = resolveMsvcToolchain(msvcPath);
   const asmPath = path.join(workDir, `out_${profileName}.asm`);
   const objPath = path.join(workDir, `out_${profileName}.obj`);
   const args = [
@@ -158,7 +284,13 @@ export function compileWithMsvc(srcFile, workDir, profileName, extraFlags = []) 
     srcFile
   ];
 
-  const stdout = execFileSync('cl', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  const res = spawnSync(tc.bin, args, { env: tc.env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  if (res.error || res.status !== 0) {
+    const detail = (res.stdout || res.stderr || res.error?.message || 'cl.exe compile failed').trim();
+    throw new Error(`MSVC compile failed: ${detail.slice(0, 300)}`);
+  }
+
+  const stdout = res.stdout || '';
   const asmText = fs.readFileSync(asmPath, 'utf8');
 
   const vecByLine = new Map();
@@ -180,7 +312,7 @@ export function compileWithMsvc(srcFile, workDir, profileName, extraFlags = []) 
 
   return {
     adapter: 'msvc',
-    compiler: `cl 19.44 /O2 /arch:AVX2 ${extraFlags.join(' ')}`.trim(),
+    compiler: `cl ${tc.version} /O2 /arch:AVX2 ${extraFlags.join(' ')}`.trim(),
     vecByLine,
     procs
   };
@@ -199,7 +331,6 @@ function classifyCpuBottleneck({ loopEntry, best, cacheUtil }) {
   const stackSpills = best?.stackSpills || 0;
   const lanes = best?.lanes || 1;
 
-  // Strictly mechanical bottleneck classification (zero subjectivity)
   let primary = 'mem-bw';
   if (gatherScatterOps >= 4) primary = 'gather-scatter';
   else if (cacheUtil < 0.5) primary = 'cache-waste';
@@ -222,7 +353,6 @@ export function matchLoopPost(loopEntry, buildResult) {
   const [lStart, lEnd] = loopEntry.source.loopLines;
   const innerLine = loopEntry.source.innerLoopLine;
 
-  // Find vectorizer report on innerLine first, then search innermost-first inside [lStart, lEnd]
   let vec = buildResult.vecByLine.get(innerLine) || null;
   if (!vec) {
     for (let ln = lEnd; ln >= lStart; ln--) {
@@ -236,7 +366,6 @@ export function matchLoopPost(loopEntry, buildResult) {
     al.srcLines.some(ln => ln >= lStart && ln <= lEnd)
   );
 
-  // Prefer the widest vectorized hot loop (`ymm` over scalar tail `$LL23` / `$LC9`)
   let best = null;
   if (candidates.length > 0) {
     best = candidates.slice().sort((a, b) => (b.lanes - a.lanes) || (b.elemsPerIter - a.elemsPerIter))[0];
@@ -271,7 +400,6 @@ export function matchLoopPost(loopEntry, buildResult) {
     };
   }
 
-  // Preserve symbolic col-major stride or AoS struct stride when register/element offsets hide it in `lea`
   const preservePreStride = loopEntry.preCompile.symbolicStride || loopEntry.preCompile.layoutOrder === 'aos';
   const strideElems = preservePreStride
     ? loopEntry.preCompile.strideElems

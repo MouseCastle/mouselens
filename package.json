@@ -1,6 +1,6 @@
 {
   "name": "mouselens",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "type": "module",
   "description": "Code-to-hardware visual execution inspector: mechanical Pre-Compile (AST) vs Post-Compile (MSVC AVX2 / CUDA nvcc) micro-scope with 3-axis hardware peak baselines.",
@@ -15,6 +15,7 @@
     "analyze": "node packages/cli/mouselens.mjs analyze examples/kernels.cpp",
     "analyze:complex": "node packages/cli/mouselens.mjs analyze examples/kernels_complex.cpp",
     "analyze:cuda": "node packages/cli/mouselens.mjs analyze examples/kernels_cuda.cu",
+    "package:vsix": "node scripts/package-vsix.mjs",
     "bump": "node scripts/bump-version.mjs"
   },
   "engines": {

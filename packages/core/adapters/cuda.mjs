@@ -1,16 +1,55 @@
 /**
  * mouselens · CUDA Post-Compile Adapter (`nvcc -cubin -Xptxas -v` + `-ptx -lineinfo`)
- * Extracts exact hardware resource counters (registers, spills, smem, barriers),
- * PTX memory/compute ops, theoretical SM occupancy, and mechanical GPU bottleneck metrics.
+ * - Auto-discovers `nvcc` via explicit `nvccPath`, PATH, `CUDA_PATH`, or standard Windows CUDA Toolkit dirs.
+ * - Automatically supplies `-ccbin <msvcDir>` on Windows when `cl.exe` is resolved via `vswhere.exe`.
+ * - Extracts exact ptxas resource counters, PTX ops, theoretical SM occupancy, and mechanical GPU bottlenecks.
  */
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { computeMemUtil } from '../ir.mjs';
+import { resolveMsvcToolchain } from './msvc.mjs';
 
-export function hasNvcc() {
-  const res = spawnSync('nvcc', ['--version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
-  return !res.error && res.status === 0;
+let cachedNvccBin = null;
+
+export function resolveNvccBin(explicitPath = '') {
+  if (explicitPath && fs.existsSync(explicitPath)) return explicitPath;
+  if (cachedNvccBin) return cachedNvccBin;
+
+  const direct = spawnSync('nvcc', ['--version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  if (!direct.error && direct.status === 0) {
+    cachedNvccBin = 'nvcc';
+    return cachedNvccBin;
+  }
+
+  if (process.env.CUDA_PATH) {
+    const ext = process.platform === 'win32' ? '.exe' : '';
+    const candidate = path.join(process.env.CUDA_PATH, 'bin', `nvcc${ext}`);
+    if (fs.existsSync(candidate)) {
+      cachedNvccBin = candidate;
+      return cachedNvccBin;
+    }
+  }
+
+  if (process.platform === 'win32') {
+    const cudaBase = path.join(process.env.ProgramFiles || 'C:\\Program Files', 'NVIDIA GPU Computing Toolkit', 'CUDA');
+    if (fs.existsSync(cudaBase)) {
+      const vers = fs.readdirSync(cudaBase).sort().reverse();
+      for (const v of vers) {
+        const candidate = path.join(cudaBase, v, 'bin', 'nvcc.exe');
+        if (fs.existsSync(candidate)) {
+          cachedNvccBin = candidate;
+          return cachedNvccBin;
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+export function hasNvcc(explicitPath = '') {
+  return Boolean(resolveNvccBin(explicitPath));
 }
 
 function parsePtxasReport(output) {
@@ -73,14 +112,31 @@ function parsePtxEntries(ptxText) {
   return blocks;
 }
 
-export function compileWithCuda(srcFile, workDir, arch = 'sm_86') {
+export function compileWithCuda(srcFile, workDir, arch = 'sm_86', { nvccPath = '', msvcPath = '' } = {}) {
+  const nvccBin = resolveNvccBin(nvccPath);
+  if (!nvccBin) {
+    throw new Error('CUDA nvcc not found. Install CUDA Toolkit or set "mouselens.nvccPath" in VS Code settings.');
+  }
+
+  let env = process.env;
+  const hostArgs = [];
+  if (process.platform === 'win32') {
+    try {
+      const msvc = resolveMsvcToolchain(msvcPath);
+      env = msvc.env;
+      if (msvc.binDir) hostArgs.push('-ccbin', msvc.binDir);
+    } catch {
+      // Let nvcc attempt default host compiler discovery
+    }
+  }
+
   const cubinPath = path.join(workDir, `out_${arch}.cubin`);
   const ptxPath = path.join(workDir, `out_${arch}.ptx`);
 
   const cubinRes = spawnSync(
-    'nvcc',
-    ['-cubin', `-arch=${arch}`, '-Xptxas', '-v', '-o', cubinPath, srcFile],
-    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
+    nvccBin,
+    [...hostArgs, '-cubin', `-arch=${arch}`, '-Xptxas', '-v', '-o', cubinPath, srcFile],
+    { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
   );
   if (cubinRes.error || cubinRes.status !== 0) {
     const detail = (cubinRes.stderr || cubinRes.stdout || cubinRes.error?.message || 'nvcc failed').trim();
@@ -88,9 +144,9 @@ export function compileWithCuda(srcFile, workDir, arch = 'sm_86') {
   }
 
   const ptxRes = spawnSync(
-    'nvcc',
-    ['-ptx', `-arch=${arch}`, '-lineinfo', '-o', ptxPath, srcFile],
-    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
+    nvccBin,
+    [...hostArgs, '-ptx', `-arch=${arch}`, '-lineinfo', '-o', ptxPath, srcFile],
+    { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
   );
   if (ptxRes.error || ptxRes.status !== 0) {
     const detail = (ptxRes.stderr || ptxRes.stdout || ptxRes.error?.message || 'nvcc -ptx failed').trim();
@@ -118,11 +174,10 @@ export function matchCudaKernelPost(kernelEntry, buildResult) {
   const isSharedTile = pre.shape === 'shared-tile';
   const obsStride = isSharedTile ? 1 : Math.max(pre.strideElems || 1, ptx ? ptx.ptxStrideElems : 1);
   const elemBytes = pre.elemBytes || 4;
-  const sectorUtil = computeMemUtil(obsStride, elemBytes, 128); // 128B global coalesced sector
+  const sectorUtil = computeMemUtil(obsStride, elemBytes, 128);
   const bankConflictWay = pre.bankConflictWay || 1;
   const activeWarpLanes = pre.hasBranch ? 16 : 32;
 
-  // Theoretical SM occupancy (Ampere sm_86 baseline: 65536 regs/SM, 48 warps/SM, 100KB smem/SM, 256-thread block)
   const regsPerThreadAligned = Math.max(8, Math.ceil((ptxas.registers || 8) / 8) * 8);
   const maxWarpsByRegs = Math.floor(65536 / (regsPerThreadAligned * 32));
   const maxWarpsBySmem = ptxas.smemBytes > 0 ? Math.floor(102400 / ptxas.smemBytes) * 8 : 48;
@@ -135,7 +190,6 @@ export function matchCudaKernelPost(kernelEntry, buildResult) {
   const arithIntensity = Number((flopsPerThread / effGlobalBytes).toFixed(3));
   const spillBytes = ptxas.spillStores + ptxas.spillLoads;
 
-  // Strictly mechanical GPU bottleneck classification
   let primary = 'mem-bw';
   if (spillBytes > 0) primary = 'reg-spill';
   else if (bankConflictWay > 1) primary = 'bank-conflict';

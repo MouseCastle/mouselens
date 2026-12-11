@@ -4,6 +4,13 @@ All notable changes to `mouselens` are documented here.
 Package versions (`package.json` & `packages/vscode/package.json`) follow Lockstep SemVer (`0.MINOR.PATCH` pre-1.0).
 `IR_SCHEMA_VERSION` (`packages/core/ir.mjs`) is bumped independently only when the IR schema contract changes.
 
+## [0.2.1] - 2026-12-11
+- **VSIX Packaging (`scripts/package-vsix.mjs`)**: Added zero-dependency self-contained `.vsix` builder (`npm run package:vsix`) embedding `runtime/core` and `runtime/viz` + generated 128×128 PNG icon.
+- **Portable Toolchain Auto-Discovery**:
+  - `msvc.mjs`: Auto-discovers `cl.exe` via `PATH` or Windows `vswhere.exe` + `vcvars64.bat` (with locale-agnostic version parsing for non-English Windows banners).
+  - `cuda.mjs`: Auto-discovers `nvcc` via `PATH` / `CUDA_PATH` / standard CUDA Toolkit dirs and passes `-ccbin` automatically on Windows.
+- **VS Code Extension (`packages/vscode`)**: Dual-mode runtime loader (`packaged` vs `dev`), workspace settings (`mouselens.*`), `Ctrl+Alt+M` keybinding, editor title compile action, `OutputChannel` logging, and isolated VSIX unpack regression test (`npm test` 10/10 PASS).
+
 ## [0.2.0] - 2026-12-11
 - **IR v0.3**: Unified CPU SIMD + CUDA GPU SM schema with deterministic `bottleneck` metrics (`primary`, `arithIntensity`, `memUtil`, `gatherScatterOps`, `depChain`, `stackSpills`, `occupancyPct`).
 - **Core (`packages/core`)**:

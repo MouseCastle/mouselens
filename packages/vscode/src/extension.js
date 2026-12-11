@@ -1,24 +1,47 @@
 /**
  * mouselens VS Code Extension (`packages/vscode/src/extension.js`)
- * Thin IDE adapter over `packages/core` and `packages/viz`:
+ * Thin IDE adapter over `core` and `viz` (works in BOTH self-contained `.vsix` via `../runtime/`
+ * AND monorepo `F5` dev mode via `../../`):
  *   1. Live PRE inline decorations on every C/C++ loop & CUDA `__global__` kernel (0ms on edit)
  *   2. HoverProvider with zero-JS Animated SVG Data URI (3-axis hardware baseline gauges) + [Compile] link
- *   3. Cursor-synced WebviewView running shared `packages/viz/micro-scope.js` (30fps, 0% idle CPU)
+ *   3. Cursor-synced WebviewView running shared `micro-scope.js` (30fps, 0% idle CPU)
  */
 const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
-const vscode = require('vscode');
 
-const CORE_URL = pathToFileURL(path.resolve(__dirname, '../../core/index.mjs')).href;
-const SVG_URL = pathToFileURL(path.resolve(__dirname, '../../viz/micro-svg.mjs')).href;
-const VIZ_JS_PATH = path.resolve(__dirname, '../../viz/micro-scope.js');
+function resolveRuntimePaths(baseDir = __dirname) {
+  const packagedCore = path.resolve(baseDir, '../runtime/core/index.mjs');
+  const devCore = path.resolve(baseDir, '../../core/index.mjs');
+  const isPackaged = fs.existsSync(packagedCore);
+  const root = isPackaged ? path.resolve(baseDir, '../runtime') : path.resolve(baseDir, '../..');
+  return {
+    mode: isPackaged ? 'packaged' : 'dev',
+    corePath: path.join(root, 'core', 'index.mjs'),
+    svgPath: path.join(root, 'viz', 'micro-svg.mjs'),
+    vizJsPath: path.join(root, 'viz', 'micro-scope.js')
+  };
+}
 
 async function activate(context) {
-  const core = await import(CORE_URL);
-  const svgViz = await import(SVG_URL);
+  const vscode = require('vscode');
+  const runtime = resolveRuntimePaths(__dirname);
+  const core = await import(pathToFileURL(runtime.corePath).href);
+  const svgViz = await import(pathToFileURL(runtime.svgPath).href);
+  const output = vscode.window.createOutputChannel('mouselens');
 
-  let activeProfile = 'precise';
+  function getConfig() {
+    const cfg = vscode.workspace.getConfiguration('mouselens');
+    return {
+      defaultCpuProfile: cfg.get('defaultCpuProfile', 'precise'),
+      cudaArch: String(cfg.get('cudaArch', 'sm_86') || 'sm_86').trim(),
+      msvcPath: String(cfg.get('msvcPath', '') || '').trim(),
+      nvccPath: String(cfg.get('nvccPath', '') || '').trim(),
+      autoCompileOnSave: Boolean(cfg.get('autoCompileOnSave', false))
+    };
+  }
+
+  let activeProfile = getConfig().defaultCpuProfile;
   // Per-document state: { pre, compiledIr }
   const docCache = new Map();
   let scopeWebview = null;
@@ -62,7 +85,7 @@ async function activate(context) {
     let post = null;
     if (compiled && compiled.postCompile) {
       post = targetKind === 'gpu'
-        ? (compiled.postCompile.sm_86 || compiled.postCompile[Object.keys(compiled.postCompile)[0]])
+        ? compiled.postCompile[Object.keys(compiled.postCompile)[0]]
         : compiled.postCompile[activeProfile];
     }
     return {
@@ -71,7 +94,8 @@ async function activate(context) {
       loop,
       pre: loop.preCompile,
       post,
-      dirty
+      dirty,
+      gpuArch: (entry.compiledIr && entry.compiledIr.targetKind === 'gpu' && entry.compiledIr.profiles[0]) || getConfig().cudaArch
     };
   }
 
@@ -148,7 +172,7 @@ async function activate(context) {
           postChip = `\`POST: stale\` · [⚡ Compile](command:mouselens.compileCurrent)`;
         } else if (st.targetKind === 'gpu') {
           const bn = st.post.bottleneck ? st.post.bottleneck.primary : 'mem-bw';
-          postChip = `\`GPU sm_86: ${st.post.activeLanes}/32w · ${st.post.registers} regs · occ ${st.post.occupancyPct}% · [${bn}]\``;
+          postChip = `\`GPU ${st.gpuArch}: ${st.post.activeLanes}/32w · ${st.post.registers} regs · occ ${st.post.occupancyPct}% · [${bn}]\``;
         } else {
           const bn = st.post.bottleneck ? st.post.bottleneck.primary : 'mem-bw';
           postChip = `\`POST: ${st.post.lanes}× (${st.post.regBits}b) · ${st.post.vecCode}${st.post.vecReason ? ':' + st.post.vecReason : ''} · [${bn}]\` · [/${activeProfile === 'fast' ? 'fp:precise' : 'fp:fast'}](command:mouselens.toggleProfile)`;
@@ -165,7 +189,7 @@ async function activate(context) {
     resolveWebviewView(view) {
       scopeWebview = view.webview;
       view.webview.options = { enableScripts: true };
-      const vizJs = fs.readFileSync(VIZ_JS_PATH, 'utf8').replace(/<\/script/gi, '<\\/script');
+      const vizJs = fs.readFileSync(runtime.vizJsPath, 'utf8').replace(/<\/script/gi, '<\\/script');
       view.webview.html = `<!DOCTYPE html><html><head><meta charset="UTF-8"/><style>
         :root { --soft:#F1F5F9; --muted:#64748B; --hair:#E2E8F0; --border:#CBD5E1; --navy:#13294B; --blue:#0B6E99; --blue-fill:#EDF6FB; --teal:#0F766E; --teal-fill:#ECF7F5; --plum:#5B4B8A; --plum-fill:#F3F1FA; --orange:#C2590A; --orange-fill:#FDF3EA; }
         body.vscode-dark { --soft:#1E293B; --muted:#94A3B8; --hair:#1E293B; --border:#334155; --navy:#E2E8F0; --blue:#38BDF8; --blue-fill:rgba(56,189,248,0.14); --teal:#2DD4BF; --teal-fill:rgba(45,212,191,0.14); --plum:#A78BFA; --plum-fill:rgba(167,139,250,0.15); --orange:#FB923C; --orange-fill:rgba(251,146,60,0.15); }
@@ -298,21 +322,35 @@ async function activate(context) {
   });
 
   // 3. Commands: Compile Current File & Toggle CPU Profile
-  const compileCmd = vscode.commands.registerCommand('mouselens.compileCurrent', async () => {
-    const ed = vscode.window.activeTextEditor;
+  async function compileEditor(ed) {
     if (!ed || !isSupportedDoc(ed.document)) return;
+    const cfg = getConfig();
+    const fileName = path.basename(ed.document.fileName || 'file.cpp');
+    const text = ed.document.getText();
+    const t0 = Date.now();
     try {
-      const fileName = path.basename(ed.document.fileName || 'file.cpp');
-      const text = ed.document.getText();
-      const ir = core.analyzePost(text, { fileName });
+      const ir = core.analyzePost(text, {
+        fileName,
+        cudaArch: cfg.cudaArch,
+        msvcPath: cfg.msvcPath,
+        nvccPath: cfg.nvccPath
+      });
       docCache.set(ed.document.uri.toString(), { pre: core.analyzePre(text, { fileName }), compiledIr: ir });
       updateDecorations(ed);
       pushToScopeWebview(ed);
+      const elapsed = Date.now() - t0;
       const label = ir.targetKind === 'gpu' ? `CUDA ${ir.profiles[0]}` : activeProfile;
-      vscode.window.setStatusBarMessage(`mouselens: compiled ${ir.loops.length} ${ir.targetKind === 'gpu' ? 'kernels' : 'loops'} (${label})`, 3000);
+      output.appendLine(`[${new Date().toISOString()}] Compiled ${fileName} (${ir.loops.length} ${ir.targetKind === 'gpu' ? 'kernels' : 'loops'}, ${label}) in ${elapsed}ms [${runtime.mode}]`);
+      vscode.window.setStatusBarMessage(`mouselens: compiled ${ir.loops.length} ${ir.targetKind === 'gpu' ? 'kernels' : 'loops'} (${label}, ${elapsed}ms)`, 3500);
     } catch (err) {
-      vscode.window.showErrorMessage(`mouselens compile error: ${String(err.message || err).slice(0, 180)}`);
+      const msg = String(err.message || err);
+      output.appendLine(`[${new Date().toISOString()}] ERROR (${fileName}): ${msg}`);
+      vscode.window.showErrorMessage(`mouselens compile error: ${msg.slice(0, 200)}`);
     }
+  }
+
+  const compileCmd = vscode.commands.registerCommand('mouselens.compileCurrent', async () => {
+    await compileEditor(vscode.window.activeTextEditor);
   });
 
   const toggleCmd = vscode.commands.registerCommand('mouselens.toggleProfile', () => {
@@ -322,11 +360,16 @@ async function activate(context) {
     vscode.window.setStatusBarMessage(`mouselens profile: /fp:${activeProfile}`, 2500);
   });
 
-  // Live 0ms PRE updates on edit & cursor tracking
+  // Live 0ms PRE updates on edit, optional auto-compile on save, & cursor tracking
   const editDisp = vscode.workspace.onDidChangeTextDocument(ev => {
     refreshPre(ev.document);
     const ed = vscode.window.activeTextEditor;
     if (ed && ed.document === ev.document) { updateDecorations(ed); pushToScopeWebview(ed); }
+  });
+  const saveDisp = vscode.workspace.onDidSaveTextDocument(async doc => {
+    if (!getConfig().autoCompileOnSave || !isSupportedDoc(doc)) return;
+    const ed = vscode.window.activeTextEditor;
+    if (ed && ed.document === doc) await compileEditor(ed);
   });
   const selDisp = vscode.window.onDidChangeTextEditorSelection(ev => pushToScopeWebview(ev.textEditor));
   const actDisp = vscode.window.onDidChangeActiveTextEditor(ed => {
@@ -338,9 +381,11 @@ async function activate(context) {
     updateDecorations(vscode.window.activeTextEditor);
   }
 
-  context.subscriptions.push(hoverDisp, webviewDisp, compileCmd, toggleCmd, editDisp, selDisp, actDisp, okDeco, warnDeco, preDeco);
+  context.subscriptions.push(
+    output, hoverDisp, webviewDisp, compileCmd, toggleCmd, editDisp, saveDisp, selDisp, actDisp, okDeco, warnDeco, preDeco
+  );
 }
 
 function deactivate() {}
 
-module.exports = { activate, deactivate };
+module.exports = { activate, deactivate, resolveRuntimePaths };

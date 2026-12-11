@@ -8,11 +8,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { IR_SCHEMA_VERSION, TARGET_PROFILES, detectTargetKind } from './ir.mjs';
 import { parsePreCompile, parseCudaPreCompile } from './pre-ast.mjs';
-import { compileWithMsvc, matchLoopPost } from './adapters/msvc.mjs';
-import { compileWithCuda, matchCudaKernelPost, hasNvcc } from './adapters/cuda.mjs';
+import { compileWithMsvc, matchLoopPost, hasMsvc, resolveMsvcToolchain } from './adapters/msvc.mjs';
+import { compileWithCuda, matchCudaKernelPost, hasNvcc, resolveNvccBin } from './adapters/cuda.mjs';
 
 export { parsePreCompile, parseCudaPreCompile } from './pre-ast.mjs';
-export { hasNvcc } from './adapters/cuda.mjs';
+export { hasMsvc, resolveMsvcToolchain } from './adapters/msvc.mjs';
+export { hasNvcc, resolveNvccBin } from './adapters/cuda.mjs';
 export { IR_SCHEMA_VERSION, TARGET_PROFILES, hashSource, computeMemUtil, isCudaFile, detectTargetKind } from './ir.mjs';
 
 export function analyzePre(srcText, { fileName = 'kernels.cpp', targetProfile = null } = {}) {
@@ -41,6 +42,8 @@ export function analyzePost(srcText, {
   targetProfile = null,
   profiles = { precise: [], fast: ['/fp:fast'] },
   cudaArch = 'sm_86',
+  msvcPath = '',
+  nvccPath = '',
   workDir = null
 } = {}) {
   const pre = analyzePre(srcText, { fileName, targetProfile });
@@ -54,7 +57,7 @@ export function analyzePost(srcText, {
 
   try {
     if (pre.targetKind === 'gpu') {
-      const build = compileWithCuda(tempSrc, dir, cudaArch);
+      const build = compileWithCuda(tempSrc, dir, cudaArch, { nvccPath, msvcPath });
       const loops = pre.loops.map(kernel => ({
         ...kernel,
         postCompile: {
@@ -71,7 +74,7 @@ export function analyzePost(srcText, {
 
     const builds = {};
     for (const [pName, flags] of Object.entries(profiles)) {
-      builds[pName] = compileWithMsvc(tempSrc, dir, pName, flags);
+      builds[pName] = compileWithMsvc(tempSrc, dir, pName, flags, { msvcPath });
     }
 
     const loops = pre.loops.map(loop => {
