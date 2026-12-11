@@ -1,0 +1,49 @@
+{
+  "name": "mouselens-vscode",
+  "displayName": "mouselens",
+  "description": "Code-to-hardware visual execution inspector: mechanical PRE (AST) vs POST (ASM) hover SVG & live micro-scope.",
+  "version": "0.1.0",
+  "publisher": "mousecastle",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Visualization",
+    "Programming Languages"
+  ],
+  "activationEvents": [
+    "onLanguage:c",
+    "onLanguage:cpp"
+  ],
+  "main": "./src/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "mouselens.compileCurrent",
+        "title": "mouselens: Compile Current C/C++ File"
+      },
+      {
+        "command": "mouselens.toggleProfile",
+        "title": "mouselens: Toggle Compiler Profile (/fp:precise <-> /fp:fast)"
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "mouselens-container",
+          "title": "mouselens",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "mouselens-container": [
+        {
+          "type": "webview",
+          "id": "mouselens.scopeView",
+          "name": "Live Micro-Scope"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,10 @@
+node_modules/
+build/
+dist/
+*.obj
+*.asm
+*.exe
+*.pdb
+*.vsix
+.DS_Store
+Thumbs.db
