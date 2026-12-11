@@ -1,8 +1,10 @@
 # mouselens
 
-**Mechanical Pre-Compile (AST) vs. Post-Compile (MSVC AVX2 / CUDA `nvcc`) visual execution inspector — zero-prose hover micro-scope, hardware-peak baseline gauges, and VS Code extension.**
+> **Educational & tutorial micro-visualization tool** for seeing how C/C++ and CUDA loops map to CPU SIMD lanes, cache lines, AoS/SoA strides, and GPU warps/shared-memory banks — before and after compilation.
 
-`mouselens` separates what your code **mechanically says before compilation** (`PRE`: shape, stride, 2D/3D loop order, AoS struct stride, CUDA bank geometry) from what the compiler **actually emitted after compilation** (`POST`: AVX2 lane width, gather/scatter tax, alias guards, vectorizer codes, or CUDA registers, occupancy, sector/bank utilization, warp divergence) — calibrated against 100% hardware-peak baselines with zero subjective guesses and zero prose essays.
+`mouselens` is intentionally scoped as a **visual learning & teaching lens** (standalone browser micro-scope + VS Code hover/sidebar extension). It contrasts what a loop **mechanically implies before compilation** (`PRE`) against what the compiler **actually emitted** (`POST`: MSVC AVX2 or CUDA `nvcc`), calibrated against 100% hardware-peak baseline gauges with zero subjective prose.
+
+> **Looking for production bottleneck analysis?** For cross-platform (Windows/Linux/macOS) multi-thread pipeline profiling, Roofline bandwidth diagnosis, and AI coding agent MCP integration, see the companion analysis engine **MouseTrap**.
 
 ## Architecture
 
@@ -63,7 +65,9 @@ Open `packages/vscode` in VS Code and press `F5` (Run Extension Development Host
 - Hover any loop or kernel → animated SVG tooltip with 3-axis hardware peak baseline gauges (`Cache/SIMD/Clean-Roof` or `Mem-Bank/Warp/Roof`) + `[⚡ Compile]` link.
 - Open the **mouselens** sidebar view → cursor-synced 30fps live Canvas micro-scope with `/fp:precise ↔ /fp:fast`, `alias`, and `ASM/PTX` toggles.
 
-## Roadmap
-- Clang / GCC adapter (`-O3 -S -g -fsave-optimization-record` + optional `llvm-mca`)
-- Tree-sitter C/C++/CUDA WASM grammar upgrade for full macro/template AST coverage
-- Multi-architecture CUDA profiles (`sm_80`, `sm_86`, `sm_89`, `sm_90`) & SASS disassembly view
+## Scope & Maintenance Status
+- **Focused Scope**: Single-kernel / educational loop micro-visualization (1D/2D/3D CPU loops, AoS vs SoA, CUDA coalescing, warp divergence, and shared-memory bank conflicts).
+- **Zero-Dependency Runtime**: Pure Node ESM (`>=18`) + zero-dependency Canvas/SVG visualizers and self-contained `.vsix` packaging.
+
+## License
+MIT — see [LICENSE](./LICENSE).

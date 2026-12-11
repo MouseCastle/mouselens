@@ -4,6 +4,11 @@ All notable changes to `mouselens` are documented here.
 Package versions (`package.json` & `packages/vscode/package.json`) follow Lockstep SemVer (`0.MINOR.PATCH` pre-1.0).
 `IR_SCHEMA_VERSION` (`packages/core/ir.mjs`) is bumped independently only when the IR schema contract changes.
 
+## [0.2.2] - 2026-12-11
+- **Public Release Stabilization (Tutorial Visualization Scope)**:
+  - Hardened `msvc.mjs` toolchain discovery with `INCLUDE`/`LIB` environment guard and direct Visual Studio path fallback (works even when COM/`vswhere.exe` is restricted).
+  - Added root MIT `LICENSE` and updated `README.md` to clarify `mouselens` as a focused educational/tutorial micro-visualization tool alongside the companion `mousetrap` bottleneck analysis engine.
+
 ## [0.2.1] - 2026-12-11
 - **VSIX Packaging (`scripts/package-vsix.mjs`)**: Added zero-dependency self-contained `.vsix` builder (`npm run package:vsix`) embedding `runtime/core` and `runtime/viz` + generated 128×128 PNG icon.
 - **Portable Toolchain Auto-Discovery**:

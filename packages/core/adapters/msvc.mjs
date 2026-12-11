@@ -19,14 +19,25 @@ function findVsInstallViaVswhere() {
     process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)',
     'Microsoft Visual Studio', 'Installer', 'vswhere.exe'
   );
-  if (!fs.existsSync(vswhere)) return null;
-  const res = spawnSync(
-    vswhere,
-    ['-latest', '-products', '*', '-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-property', 'installationPath'],
-    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
-  );
-  const installDir = (res.stdout || '').trim().split(/\r?\n/)[0];
-  return installDir && fs.existsSync(installDir) ? installDir : null;
+  if (fs.existsSync(vswhere)) {
+    const res = spawnSync(
+      vswhere,
+      ['-latest', '-products', '*', '-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-property', 'installationPath'],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+    const installDir = (res.stdout || '').trim().split(/\r?\n/)[0];
+    if (installDir && fs.existsSync(installDir)) return installDir;
+  }
+  const pf = process.env.ProgramFiles || 'C:\\Program Files';
+  for (const year of ['2022', '2019']) {
+    for (const ed of ['Community', 'Professional', 'Enterprise', 'BuildTools']) {
+      const dir = path.join(pf, 'Microsoft Visual Studio', year, ed);
+      if (fs.existsSync(path.join(dir, 'VC', 'Auxiliary', 'Build', 'vcvars64.bat'))) {
+        return dir;
+      }
+    }
+  }
+  return null;
 }
 
 function captureVcvars64Env(vsInstallDir) {
@@ -84,8 +95,10 @@ export function resolveMsvcToolchain(explicitPath = '') {
     };
   }
 
-  // Fast path: `cl` already on PATH (Developer Prompt or user-configured PATH)
-  const directVer = probeClVersion('cl', process.env);
+  // Fast path: `cl` already on PATH AND INCLUDE/LIB configured (Developer Prompt)
+  const hasIncludeEnv = Boolean((process.env.INCLUDE || process.env.Include || '').trim());
+  const hasLibEnv = Boolean((process.env.LIB || process.env.Lib || '').trim());
+  const directVer = (hasIncludeEnv && hasLibEnv) ? probeClVersion('cl', process.env) : null;
   if (directVer) {
     // Also locate absolute cl.exe path via `where cl` for CUDA `-ccbin` if needed
     let resolvedBin = 'cl';

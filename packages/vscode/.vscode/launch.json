@@ -7,7 +7,7 @@
       "request": "launch",
       "args": [
         "--extensionDevelopmentPath=${workspaceFolder}",
-        "d:/agy_test/mouselens/examples"
+        "${workspaceFolder}/../../examples"
       ]
     }
   ]

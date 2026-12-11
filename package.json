@@ -1,6 +1,6 @@
 {
   "name": "mouselens",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "private": true,
   "type": "module",
   "description": "Code-to-hardware visual execution inspector: mechanical Pre-Compile (AST) vs Post-Compile (MSVC AVX2 / CUDA nvcc) micro-scope with 3-axis hardware peak baselines.",
