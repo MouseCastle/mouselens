@@ -121,6 +121,23 @@ describe('mouselens viz · Shared Canvas & Zero-JS Hover Animated SVG', () => {
     const decoded = Buffer.from(postUri.split(',')[1], 'base64').toString('utf8');
     assert.match(decoded, /<animate\b/);
     assert.equal(/<script/i.test(decoded), false);
+
+    // 2D Hover Animated SVG (row-major vectorized vs col-major jump)
+    const row2dSvg = renderHoverSvg({
+      pre: { dims: 2, layoutOrder: 'row', shape: 'reduce', strideElems: 1, inputs: ['mat'], output: 'acc' },
+      post: { lanes: 8, strideElems: 1, guardBranches: 0 },
+      dirty: false
+    });
+    assert.match(row2dSvg, /4x8 · row-seq/);
+    assert.match(row2dSvg, /attributeName="y"/);
+
+    const col2dSvg = renderHoverSvg({
+      pre: { dims: 2, layoutOrder: 'col', shape: 'reduce', strideElems: 8, inputs: ['mat'], output: 'acc' },
+      post: { lanes: 1, strideElems: 8, guardBranches: 0 },
+      dirty: false
+    });
+    assert.match(col2dSvg, /4x8 · col-jump/);
+    assert.match(col2dSvg, /attributeName="x"/);
   });
 });
 

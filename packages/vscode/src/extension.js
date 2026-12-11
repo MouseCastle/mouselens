@@ -129,7 +129,7 @@ async function activate(context) {
     }
   });
 
-  // 2. Side WebviewView Provider (Full 30fps Shared Canvas)
+  // 2. Side WebviewView Provider (Full 30fps Shared Canvas + Profile / Alias / ASM Toggles)
   const webviewDisp = vscode.window.registerWebviewViewProvider('mouselens.scopeView', {
     resolveWebviewView(view) {
       scopeWebview = view.webview;
@@ -139,24 +139,92 @@ async function activate(context) {
         :root { --soft:#F1F5F9; --muted:#64748B; --hair:#E2E8F0; --border:#CBD5E1; --navy:#13294B; --blue:#0B6E99; --blue-fill:#EDF6FB; --teal:#0F766E; --teal-fill:#ECF7F5; --plum:#5B4B8A; --plum-fill:#F3F1FA; --orange:#C2590A; --orange-fill:#FDF3EA; }
         body.vscode-dark { --soft:#1E293B; --muted:#94A3B8; --hair:#1E293B; --border:#334155; --navy:#E2E8F0; --blue:#38BDF8; --blue-fill:rgba(56,189,248,0.14); --teal:#2DD4BF; --teal-fill:rgba(45,212,191,0.14); --plum:#A78BFA; --plum-fill:rgba(167,139,250,0.15); --orange:#FB923C; --orange-fill:rgba(251,146,60,0.15); }
         body { margin:0; padding:8px; font:11px/1.4 ui-monospace,Consolas,monospace; color:var(--vscode-foreground); }
-        .row { display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:6px; }
-        button { border:1px solid var(--border); background:transparent; color:inherit; font:700 10px ui-monospace,monospace; padding:3px 7px; border-radius:4px; cursor:pointer; }
+        .bar { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:5px; margin-bottom:6px; }
+        .tools { display:flex; align-items:center; gap:4px; }
+        button { border:1px solid var(--border); background:transparent; color:inherit; font:700 10px ui-monospace,monospace; padding:3px 6px; border-radius:4px; cursor:pointer; }
+        button:hover { border-color:var(--blue); color:var(--blue); }
+        button.on { background:var(--blue-fill); border-color:var(--blue); color:var(--blue); }
+        button.cta { background:var(--orange); border-color:var(--orange); color:#fff; }
+        .facts { display:flex; flex-wrap:wrap; gap:4px; margin-bottom:6px; font-size:10px; }
+        .fc { padding:1px 5px; border-radius:3px; background:var(--soft); }
+        .fc.stale { background:var(--orange-fill); color:var(--orange); }
         canvas { width:100%; max-width:372px; height:118px; display:block; }
+        pre.asm { display:none; margin:8px 0 0; padding:6px 8px; background:var(--soft); border:1px solid var(--hair); border-radius:5px; font:10px/1.42 ui-monospace,monospace; overflow:auto; max-height:170px; }
+        pre.asm.open { display:block; }
       </style></head><body>
-        <div class="row"><span id="hdr">Place cursor in a C/C++ loop</span><button id="cBtn">⚡ Compile</button></div>
+        <div class="bar">
+          <span id="hdr">Place cursor in a C/C++ loop</span>
+          <div class="tools">
+            <button id="profBtn">/fp:precise</button>
+            <button id="aliasBtn" style="display:none;">alias</button>
+            <button id="asmBtn" style="display:none;">ASM</button>
+            <button id="cBtn">⚡ Compile</button>
+          </div>
+        </div>
+        <div class="facts" id="facts"></div>
         <canvas id="cv" width="372" height="118"></canvas>
+        <pre class="asm" id="asmBox"></pre>
         <script>${vizJs}</script>
         <script>
           const vscodeApi = acquireVsCodeApi();
           const cv = document.getElementById('cv');
           const hdr = document.getElementById('hdr');
-          let curState = null, raf = null, simT = 0, lastT = 0, lastD = 0;
-          document.getElementById('cBtn').addEventListener('click', () => vscodeApi.postMessage({ type: 'compile' }));
+          const facts = document.getElementById('facts');
+          const profBtn = document.getElementById('profBtn');
+          const aliasBtn = document.getElementById('aliasBtn');
+          const asmBtn = document.getElementById('asmBtn');
+          const cBtn = document.getElementById('cBtn');
+          const asmBox = document.getElementById('asmBox');
+          let curState = null, curProfile = 'precise', showAsm = false, overlap = false;
+          let raf = null, simT = 0, lastT = 0, lastD = 0;
+
+          cBtn.addEventListener('click', () => vscodeApi.postMessage({ type: 'compile' }));
+          profBtn.addEventListener('click', () => vscodeApi.postMessage({ type: 'toggleProfile' }));
+          aliasBtn.addEventListener('click', () => { overlap = !overlap; simT = 0; syncUi(); });
+          asmBtn.addEventListener('click', () => { showAsm = !showAsm; syncUi(); });
+
+          function esc(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+          function syncUi() {
+            profBtn.textContent = '/fp:' + curProfile;
+            profBtn.classList.toggle('on', curProfile === 'fast');
+            if (!curState) {
+              hdr.textContent = 'No loop at cursor';
+              facts.innerHTML = '';
+              aliasBtn.style.display = 'none';
+              asmBtn.style.display = 'none';
+              asmBox.classList.remove('open');
+              cBtn.classList.remove('cta');
+              return;
+            }
+            const { pre, post, dirty } = curState;
+            cBtn.classList.toggle('cta', dirty || !post);
+            if (dirty || !post) {
+              hdr.textContent = 'PRE · ' + pre.shape + (pre.dims === 2 ? ' 2D-' + pre.layoutOrder : ' s' + pre.strideElems);
+              facts.innerHTML = '<span class="fc">PRE:' + esc(pre.shape) + ' s' + pre.strideElems + ' (' + pre.strideBytes + 'B)</span><span class="fc stale">POST: stale — compile</span>';
+              aliasBtn.style.display = 'none';
+              asmBtn.style.display = 'none';
+              asmBox.classList.remove('open');
+            } else {
+              const lanes = (post.guardBranches > 0 && overlap) ? 1 : post.lanes;
+              hdr.textContent = lanes + '× (' + (lanes * 32) + 'b) · ' + post.vecCode + (post.vecReason ? ':' + post.vecReason : '');
+              facts.innerHTML = '<span class="fc">PRE:' + esc(pre.shape) + ' s' + pre.strideElems + '</span><span class="fc">POST:' + post.stepBytes + 'B unroll×' + post.unroll + (post.guardBranches > 0 ? ' guard×' + post.guardBranches : '') + '</span>';
+              aliasBtn.style.display = post.guardBranches > 0 ? 'inline-block' : 'none';
+              aliasBtn.classList.toggle('cta', overlap);
+              aliasBtn.textContent = overlap ? 'alias:ON' : 'alias';
+              asmBtn.style.display = 'inline-block';
+              asmBtn.classList.toggle('on', showAsm);
+              asmBox.classList.toggle('open', showAsm);
+              if (showAsm) asmBox.textContent = [...post.hotLoopAsm, ...(post.epilogueAsm.length ? ['; epilogue', ...post.epilogueAsm] : [])].join('\\n');
+            }
+          }
+
           window.addEventListener('message', e => {
             if (e.data && e.data.type === 'state') {
+              curProfile = e.data.profile || curProfile;
+              const prevId = curState ? curState.id : null;
               curState = e.data.state;
-              simT = 0;
-              hdr.textContent = curState ? (curState.dirty ? 'PRE · ' + curState.pre.shape + ' s' + curState.pre.strideElems + ' (compile)' : curState.post.lanes + '× · ' + curState.post.stepBytes + 'B · ' + curState.post.vecCode) : 'No loop at cursor';
+              if (!curState || curState.id !== prevId) { simT = 0; overlap = false; }
+              syncUi();
               if (curState && !raf) { lastT = 0; lastD = 0; raf = requestAnimationFrame(tick); }
             }
           });
@@ -164,13 +232,18 @@ async function activate(context) {
             if (!curState || document.hidden) { raf = null; return; }
             if (!lastT) lastT = ts;
             simT += Math.min(0.06, (ts - lastT) / 1000); lastT = ts;
-            if (ts - lastD >= 33) { lastD = ts; window.MouseLensScope.drawMicroScope(cv, curState, simT); }
+            if (ts - lastD >= 33) {
+              lastD = ts;
+              window.MouseLensScope.drawMicroScope(cv, { ...curState, overlap }, simT);
+            }
             raf = requestAnimationFrame(tick);
           }
         </script>
       </body></html>`;
       view.webview.onDidReceiveMessage(msg => {
-        if (msg && msg.type === 'compile') vscode.commands.executeCommand('mouselens.compileCurrent');
+        if (!msg) return;
+        if (msg.type === 'compile') vscode.commands.executeCommand('mouselens.compileCurrent');
+        if (msg.type === 'toggleProfile') vscode.commands.executeCommand('mouselens.toggleProfile');
       });
       pushToScopeWebview(vscode.window.activeTextEditor);
     }
