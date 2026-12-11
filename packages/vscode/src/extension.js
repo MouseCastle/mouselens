@@ -1,8 +1,8 @@
 /**
  * mouselens VS Code Extension (`packages/vscode/src/extension.js`)
  * Thin IDE adapter over `packages/core` and `packages/viz`:
- *   1. Live PRE inline decorations on every C/C++ loop (0ms on edit)
- *   2. HoverProvider with zero-JS Animated SVG Data URI + [Compile] command link
+ *   1. Live PRE inline decorations on every C/C++ loop & CUDA `__global__` kernel (0ms on edit)
+ *   2. HoverProvider with zero-JS Animated SVG Data URI (3-axis hardware baseline gauges) + [Compile] link
  *   3. Cursor-synced WebviewView running shared `packages/viz/micro-scope.js` (30fps, 0% idle CPU)
  */
 const fs = require('node:fs');
@@ -33,12 +33,18 @@ async function activate(context) {
     after: { margin: '0 0 0 16px', color: '#0B6E99', fontStyle: 'italic' }
   });
 
-  function isCppDoc(doc) {
-    return doc && (doc.languageId === 'cpp' || doc.languageId === 'c');
+  function isSupportedDoc(doc) {
+    if (!doc) return false;
+    if (doc.languageId === 'cpp' || doc.languageId === 'c' || doc.languageId === 'cuda-cpp') return true;
+    return /\.(?:c|cc|cpp|cxx|h|hpp|cu|cuh)$/i.test(doc.fileName || '');
+  }
+
+  function isBadBottleneck(primary) {
+    return Boolean(primary && primary !== 'mem-bw' && primary !== 'compute');
   }
 
   function refreshPre(doc) {
-    if (!isCppDoc(doc)) return null;
+    if (!isSupportedDoc(doc)) return null;
     const key = doc.uri.toString();
     const prev = docCache.get(key) || { pre: null, compiledIr: null };
     const pre = core.analyzePre(doc.getText(), { fileName: path.basename(doc.fileName || 'file.cpp') });
@@ -52,11 +58,19 @@ async function activate(context) {
       ? entry.compiledIr.loops.find(l => l.id === loop.id || (l.fnName === loop.fnName && l.loopIndex === loop.loopIndex))
       : null;
     const dirty = !compiled || compiled.loopHash !== loop.loopHash || compiled.sourceHash !== loop.sourceHash;
+    const targetKind = loop.targetKind || (entry.pre && entry.pre.targetKind) || 'cpu';
+    let post = null;
+    if (compiled && compiled.postCompile) {
+      post = targetKind === 'gpu'
+        ? (compiled.postCompile.sm_86 || compiled.postCompile[Object.keys(compiled.postCompile)[0]])
+        : compiled.postCompile[activeProfile];
+    }
     return {
       id: loop.id,
+      targetKind,
       loop,
       pre: loop.preCompile,
-      post: compiled ? compiled.postCompile[activeProfile] : null,
+      post,
       dirty
     };
   }
@@ -69,7 +83,7 @@ async function activate(context) {
   }
 
   function updateDecorations(editor) {
-    if (!editor || !isCppDoc(editor.document)) return;
+    if (!editor || !isSupportedDoc(editor.document)) return;
     const entry = docCache.get(editor.document.uri.toString()) || refreshPre(editor.document);
     if (!entry || !entry.pre) return;
 
@@ -84,16 +98,17 @@ async function activate(context) {
           range,
           renderOptions: { after: { contentText: `✎ PRE · ${st.pre.shape} · s${st.pre.strideElems} · compile` } }
         });
-      } else if (st.post.lanes >= 8) {
-        okRanges.push({
-          range,
-          renderOptions: { after: { contentText: `⚡ ${st.post.lanes}× · ${st.post.stepBytes}B · ${st.post.vecCode}` } }
-        });
+      } else if (st.targetKind === 'gpu') {
+        const bn = st.post.bottleneck ? st.post.bottleneck.primary : 'mem-bw';
+        const txt = `${isBadBottleneck(bn) ? '⚠' : '⚡'} ${st.post.activeLanes}/32w · ${st.post.registers}r · [${bn}]`;
+        (isBadBottleneck(bn) ? warnRanges : okRanges).push({ range, renderOptions: { after: { contentText: txt } } });
       } else {
-        warnRanges.push({
-          range,
-          renderOptions: { after: { contentText: `⚠ ${st.post.lanes}× · ${st.post.stepBytes}B · ${st.post.vecCode}${st.post.vecReason ? ':' + st.post.vecReason : ''}` } }
-        });
+        const bn = st.post.bottleneck ? st.post.bottleneck.primary : '';
+        const bad = st.post.lanes < 8 || isBadBottleneck(bn);
+        const txt = bad
+          ? `⚠ ${st.post.lanes}× · ${st.post.stepBytes}B · ${st.post.vecCode}${st.post.vecReason ? ':' + st.post.vecReason : ''} · [${bn}]`
+          : `⚡ ${st.post.lanes}× · ${st.post.stepBytes}B · ${st.post.vecCode} · [${bn}]`;
+        (bad ? warnRanges : okRanges).push({ range, renderOptions: { after: { contentText: txt } } });
       }
     }
     editor.setDecorations(okDeco, okRanges);
@@ -102,34 +117,50 @@ async function activate(context) {
   }
 
   function pushToScopeWebview(editor) {
-    if (!scopeWebview || !editor || !isCppDoc(editor.document)) return;
+    if (!scopeWebview || !editor || !isSupportedDoc(editor.document)) return;
     const ln = editor.selection.active.line + 1;
     const st = findLoopAtLine(editor.document, ln);
     scopeWebview.postMessage({ type: 'state', profile: activeProfile, state: st });
   }
 
   // 1. Hover Provider (Zero-JS Animated SVG Data URI + Clickable Compile Link)
-  const hoverDisp = vscode.languages.registerHoverProvider(['c', 'cpp'], {
-    provideHover(doc, pos) {
-      const st = findLoopAtLine(doc, pos.line + 1);
-      if (!st) return null;
-      const isDark = vscode.window.activeColorTheme.kind === vscode.ColorThemeKind.Dark;
-      const uri = svgViz.renderHoverSvgDataUri({ pre: st.pre, post: st.post, dirty: st.dirty, dark: isDark });
+  const hoverDisp = vscode.languages.registerHoverProvider(
+    [{ language: 'c' }, { language: 'cpp' }, { language: 'cuda-cpp' }, { pattern: '**/*.{cu,cuh}' }],
+    {
+      provideHover(doc, pos) {
+        const st = findLoopAtLine(doc, pos.line + 1);
+        if (!st) return null;
+        const isDark = vscode.window.activeColorTheme.kind === vscode.ColorThemeKind.Dark;
+        const uri = svgViz.renderHoverSvgDataUri({
+          pre: st.pre,
+          post: st.post,
+          dirty: st.dirty,
+          dark: isDark,
+          targetKind: st.targetKind
+        });
 
-      const md = new vscode.MarkdownString();
-      md.isTrusted = true;
-      md.supportHtml = true;
-      const preChip = `\`PRE: ${st.pre.shape} · s${st.pre.strideElems} (${st.pre.strideBytes}B) · ${st.pre.dependency}\``;
-      const postChip = st.dirty || !st.post
-        ? `\`POST: stale\` · [⚡ Compile](command:mouselens.compileCurrent)`
-        : `\`POST: ${st.post.lanes}× (${st.post.regBits}b) · ${st.post.stepBytes}B · ${st.post.vecCode}${st.post.vecReason ? ':' + st.post.vecReason : ''}\` · [/${activeProfile === 'fast' ? 'fp:precise' : 'fp:fast'}](command:mouselens.toggleProfile)`;
+        const md = new vscode.MarkdownString();
+        md.isTrusted = true;
+        md.supportHtml = true;
+        const preChip = `\`PRE: ${st.pre.shape} · s${st.pre.strideElems} (${st.pre.strideBytes}B)\``;
+        let postChip;
+        if (st.dirty || !st.post) {
+          postChip = `\`POST: stale\` · [⚡ Compile](command:mouselens.compileCurrent)`;
+        } else if (st.targetKind === 'gpu') {
+          const bn = st.post.bottleneck ? st.post.bottleneck.primary : 'mem-bw';
+          postChip = `\`GPU sm_86: ${st.post.activeLanes}/32w · ${st.post.registers} regs · occ ${st.post.occupancyPct}% · [${bn}]\``;
+        } else {
+          const bn = st.post.bottleneck ? st.post.bottleneck.primary : 'mem-bw';
+          postChip = `\`POST: ${st.post.lanes}× (${st.post.regBits}b) · ${st.post.vecCode}${st.post.vecReason ? ':' + st.post.vecReason : ''} · [${bn}]\` · [/${activeProfile === 'fast' ? 'fp:precise' : 'fp:fast'}](command:mouselens.toggleProfile)`;
+        }
 
-      md.appendMarkdown(`**mouselens** · ${preChip}  \n${postChip}\n\n![mouselens scope](${uri})`);
-      return new vscode.Hover(md);
+        md.appendMarkdown(`**mouselens** · ${preChip}  \n${postChip}\n\n![mouselens scope](${uri})`);
+        return new vscode.Hover(md);
+      }
     }
-  });
+  );
 
-  // 2. Side WebviewView Provider (Full 30fps Shared Canvas + Profile / Alias / ASM Toggles)
+  // 2. Side WebviewView Provider (Full 30fps Shared Canvas + Profile / Alias / ASM-PTX Toggles)
   const webviewDisp = vscode.window.registerWebviewViewProvider('mouselens.scopeView', {
     resolveWebviewView(view) {
       scopeWebview = view.webview;
@@ -148,12 +179,13 @@ async function activate(context) {
         .facts { display:flex; flex-wrap:wrap; gap:4px; margin-bottom:6px; font-size:10px; }
         .fc { padding:1px 5px; border-radius:3px; background:var(--soft); }
         .fc.stale { background:var(--orange-fill); color:var(--orange); }
-        canvas { width:100%; max-width:372px; height:118px; display:block; }
+        .fc.ok { background:var(--teal-fill); color:var(--teal); }
+        canvas { width:100%; max-width:396px; height:164px; display:block; }
         pre.asm { display:none; margin:8px 0 0; padding:6px 8px; background:var(--soft); border:1px solid var(--hair); border-radius:5px; font:10px/1.42 ui-monospace,monospace; overflow:auto; max-height:170px; }
         pre.asm.open { display:block; }
       </style></head><body>
         <div class="bar">
-          <span id="hdr">Place cursor in a C/C++ loop</span>
+          <span id="hdr">Place cursor in a C/C++ loop or CUDA kernel</span>
           <div class="tools">
             <button id="profBtn">/fp:precise</button>
             <button id="aliasBtn" style="display:none;">alias</button>
@@ -162,7 +194,7 @@ async function activate(context) {
           </div>
         </div>
         <div class="facts" id="facts"></div>
-        <canvas id="cv" width="372" height="118"></canvas>
+        <canvas id="cv" width="396" height="164"></canvas>
         <pre class="asm" id="asmBox"></pre>
         <script>${vizJs}</script>
         <script>
@@ -184,11 +216,17 @@ async function activate(context) {
           asmBtn.addEventListener('click', () => { showAsm = !showAsm; syncUi(); });
 
           function esc(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+          function isBad(p) { return p && p !== 'mem-bw' && p !== 'compute'; }
+
           function syncUi() {
+            const isGpu = curState && curState.targetKind === 'gpu';
+            profBtn.style.display = isGpu ? 'none' : 'inline-block';
             profBtn.textContent = '/fp:' + curProfile;
             profBtn.classList.toggle('on', curProfile === 'fast');
+            asmBtn.textContent = isGpu ? 'PTX' : 'ASM';
+
             if (!curState) {
-              hdr.textContent = 'No loop at cursor';
+              hdr.textContent = 'No loop/kernel at cursor';
               facts.innerHTML = '';
               aliasBtn.style.display = 'none';
               asmBtn.style.display = 'none';
@@ -204,17 +242,27 @@ async function activate(context) {
               aliasBtn.style.display = 'none';
               asmBtn.style.display = 'none';
               asmBox.classList.remove('open');
+            } else if (isGpu) {
+              const bn = post.bottleneck || { primary: 'mem-bw', arithIntensity: 0 };
+              hdr.textContent = post.activeLanes + '/32w · ' + post.registers + 'r · occ ' + post.occupancyPct + '%';
+              facts.innerHTML = '<span class="fc ' + (isBad(bn.primary) ? 'stale' : 'ok') + '">[' + esc(bn.primary) + ']</span><span class="fc">AI ' + bn.arithIntensity + '</span><span class="fc">smem ' + post.smemBytes + 'B</span>';
+              aliasBtn.style.display = 'none';
+              asmBtn.style.display = 'inline-block';
+              asmBtn.classList.toggle('on', showAsm);
+              asmBox.classList.toggle('open', showAsm);
+              if (showAsm) asmBox.textContent = (post.ptxAsm || post.hotLoopAsm || []).join('\\n');
             } else {
+              const bn = post.bottleneck || { primary: 'mem-bw', arithIntensity: 0 };
               const lanes = (post.guardBranches > 0 && overlap) ? 1 : post.lanes;
               hdr.textContent = lanes + '× (' + (lanes * 32) + 'b) · ' + post.vecCode + (post.vecReason ? ':' + post.vecReason : '');
-              facts.innerHTML = '<span class="fc">PRE:' + esc(pre.shape) + ' s' + pre.strideElems + '</span><span class="fc">POST:' + post.stepBytes + 'B unroll×' + post.unroll + (post.guardBranches > 0 ? ' guard×' + post.guardBranches : '') + '</span>';
+              facts.innerHTML = '<span class="fc ' + (isBad(bn.primary) ? 'stale' : 'ok') + '">[' + esc(bn.primary) + ']</span><span class="fc">AI ' + bn.arithIntensity + '</span><span class="fc">POST:' + post.stepBytes + 'B u×' + post.unroll + (post.guardBranches > 0 ? ' g×' + post.guardBranches : '') + '</span>';
               aliasBtn.style.display = post.guardBranches > 0 ? 'inline-block' : 'none';
               aliasBtn.classList.toggle('cta', overlap);
               aliasBtn.textContent = overlap ? 'alias:ON' : 'alias';
               asmBtn.style.display = 'inline-block';
               asmBtn.classList.toggle('on', showAsm);
               asmBox.classList.toggle('open', showAsm);
-              if (showAsm) asmBox.textContent = [...post.hotLoopAsm, ...(post.epilogueAsm.length ? ['; epilogue', ...post.epilogueAsm] : [])].join('\\n');
+              if (showAsm) asmBox.textContent = [...(post.hotLoopAsm || []), ...(post.epilogueAsm && post.epilogueAsm.length ? ['; epilogue', ...post.epilogueAsm] : [])].join('\\n');
             }
           }
 
@@ -249,16 +297,19 @@ async function activate(context) {
     }
   });
 
-  // 3. Commands: Compile Current File & Toggle Profile
+  // 3. Commands: Compile Current File & Toggle CPU Profile
   const compileCmd = vscode.commands.registerCommand('mouselens.compileCurrent', async () => {
     const ed = vscode.window.activeTextEditor;
-    if (!ed || !isCppDoc(ed.document)) return;
+    if (!ed || !isSupportedDoc(ed.document)) return;
     try {
-      const ir = core.analyzePost(ed.document.getText(), { fileName: path.basename(ed.document.fileName || 'file.cpp') });
-      docCache.set(ed.document.uri.toString(), { pre: core.analyzePre(ed.document.getText()), compiledIr: ir });
+      const fileName = path.basename(ed.document.fileName || 'file.cpp');
+      const text = ed.document.getText();
+      const ir = core.analyzePost(text, { fileName });
+      docCache.set(ed.document.uri.toString(), { pre: core.analyzePre(text, { fileName }), compiledIr: ir });
       updateDecorations(ed);
       pushToScopeWebview(ed);
-      vscode.window.setStatusBarMessage(`mouselens: compiled ${ir.loops.length} loops (${activeProfile})`, 3000);
+      const label = ir.targetKind === 'gpu' ? `CUDA ${ir.profiles[0]}` : activeProfile;
+      vscode.window.setStatusBarMessage(`mouselens: compiled ${ir.loops.length} ${ir.targetKind === 'gpu' ? 'kernels' : 'loops'} (${label})`, 3000);
     } catch (err) {
       vscode.window.showErrorMessage(`mouselens compile error: ${String(err.message || err).slice(0, 180)}`);
     }

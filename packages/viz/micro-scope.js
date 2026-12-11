@@ -3,13 +3,16 @@
  * Works identically inside VS Code WebviewView and Standalone Browser Tooltip.
  * Supports:
  *   - PRE uncompiled preview (neutral dashed `?` width — zero compiler speculation)
- *   - POST observed 1D tape (contiguous / strided / map / reduce / alias-guard)
- *   - POST/PRE 2D mini-grid (row-major horizontal sweep vs col-major vertical jump)
+ *   - POST observed CPU 1D / AoS / 2D + 3-Axis Hardware Peak Baseline Gauges (Cache / SIMD / Clean-Roof)
+ *   - POST observed GPU CUDA (128B sector / 32-bank / Warp32) + 3-Axis Peak Baseline Gauges (Mem-Bank / Warp / Roof)
  */
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory();
   else root.MouseLensScope = factory();
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
+  const SCOPE_WIDTH = 396;
+  const SCOPE_HEIGHT = 164;
+
   function readPalette(doc) {
     const cs = getComputedStyle(doc.documentElement);
     const g = (k, fb) => cs.getPropertyValue(k).trim() || fb;
@@ -32,11 +35,12 @@
 
   function drawMicroScope(canvas, state, simTime) {
     if (!canvas || !state || !state.pre) return;
-    const { pre, post, dirty = false, overlap = false } = state;
+    const { pre, post = null, dirty = false, overlap = false } = state;
+    const targetKind = state.targetKind || (state.loop && state.loop.targetKind) || (pre.shape === 'gpu-map' || pre.shape === 'shared-tile' ? 'gpu' : 'cpu');
     const C = readPalette(canvas.ownerDocument || document);
 
     const dpr = Math.min(2, (typeof window !== 'undefined' ? window.devicePixelRatio : 1) || 1);
-    const W = 372, H = 118;
+    const W = SCOPE_WIDTH, H = SCOPE_HEIGHT;
     if (canvas.width !== W * dpr || canvas.height !== H * dpr) {
       canvas.width = W * dpr;
       canvas.height = H * dpr;
@@ -45,287 +49,381 @@
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, W, H);
 
+    // Helper: 3-bar Baseline Comparison Gauge vs 100% Hardware Ideal Peak
+    function drawBaselineGauges(y0, rows) {
+      const lx = 44, barW = W - lx - 96;
+      ctx.save();
+      ctx.strokeStyle = C.border;
+      ctx.setLineDash([2, 2]);
+      ctx.beginPath();
+      ctx.moveTo(lx + barW, y0 - 2);
+      ctx.lineTo(lx + barW, y0 + rows.length * 16 - 2);
+      ctx.stroke();
+      ctx.restore();
+
+      rows.forEach((row, idx) => {
+        const y = y0 + idx * 16;
+        ctx.font = '700 9px monospace';
+        ctx.fillStyle = C.muted;
+        ctx.textAlign = 'right';
+        ctx.fillText(row.label, lx - 6, y + 9);
+        ctx.textAlign = 'left';
+
+        ctx.fillStyle = C.soft;
+        ctx.fillRect(lx, y + 1, barW, 10);
+        ctx.strokeStyle = C.hair;
+        ctx.lineWidth = 0.8;
+        ctx.strokeRect(lx, y + 1, barW, 10);
+
+        const frac = Math.max(0.03, Math.min(1, row.frac));
+        ctx.fillStyle = row.color;
+        ctx.fillRect(lx, y + 1, barW * frac, 10);
+
+        ctx.font = '700 9px monospace';
+        ctx.fillStyle = row.textColor || C.navy;
+        ctx.fillText(row.valueText, lx + barW + 6, y + 9.5);
+      });
+    }
+
+    // =========================================================================
+    // GPU CUDA VISUALIZER (PRE & POST)
+    // =========================================================================
+    if (targetKind === 'gpu') {
+      const lx = 44, tw = W - lx - 10;
+      const cw = tw / 32;
+      const isBank = pre.shape === 'shared-tile';
+      const memY = 18, memH = 15;
+
+      ctx.font = '700 9.5px monospace';
+      ctx.fillStyle = C.muted;
+      ctx.textAlign = 'right';
+      ctx.fillText(isBank ? '32bank' : '128B', lx - 6, 28);
+      ctx.textAlign = 'left';
+
+      if (dirty || !post) {
+        ctx.fillStyle = C.blue;
+        ctx.fillText('PRE · ' + (isBank ? 'shared-tile (' + (pre.sharedCols || 32) + ' cols)' : 'global stride ' + pre.strideElems + '×4B'), lx, 11);
+        for (let i = 0; i < 32; i++) {
+          const x = lx + i * cw;
+          ctx.fillStyle = C.soft;
+          ctx.fillRect(x + 0.5, memY, cw - 1, memH);
+          ctx.strokeStyle = C.hair; ctx.lineWidth = 0.7;
+          ctx.strokeRect(x + 0.5, memY, cw - 1, memH);
+        }
+        const bw = 248, bh = 24, bx = lx + (tw - bw) / 2, by = 60;
+        ctx.save();
+        ctx.fillStyle = C.blueFill;
+        ctx.strokeStyle = C.blue;
+        ctx.lineWidth = 1.2;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath(); ctx.roundRect(bx, by, bw, bh, 12); ctx.fill(); ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.font = '700 10px monospace';
+        ctx.fillStyle = C.blue;
+        ctx.textAlign = 'center';
+        ctx.fillText('warp / ptxas ? — compile to observe', lx + tw / 2, by + 15);
+        ctx.restore();
+        return;
+      }
+
+      const bn = post.bottleneck || { primary: 'mem-bw', arithIntensity: 0.1 };
+      const bankWay = post.bankConflictWay || 1;
+      const sectorUtil = post.sectorUtil != null ? post.sectorUtil : 1;
+      const activeLanes = post.activeLanes != null ? post.activeLanes : 32;
+      const isDiv = bn.primary === 'warp-divergence';
+      const isStrided = sectorUtil < 0.5;
+      const isCompute = bn.primary === 'compute';
+
+      const totalBeats = isDiv ? 2 : (isStrided ? 8 : (isBank && bankWay > 1 ? 8 : 1));
+      const beatDur = isCompute ? 0.35 : (totalBeats === 1 ? 0.7 : 0.42);
+      const tb = simTime / beatDur;
+      const beat = Math.floor(tb) % totalBeats;
+      const phase = tb - Math.floor(tb);
+      const pulse = Math.sin(phase * Math.PI);
+
+      const costLabel = isBank
+        ? (bankWay > 1 ? bankWay + '-way serial on Bank 0  (baseline: 1-way)' : '1-way conflict-free across 32 banks  (baseline: 1-way)')
+        : (isStrided
+          ? 'tx ' + (beat + 1) + '/8 sectors for 1 warp  (baseline: 1× tx)'
+          : (isDiv
+            ? 'pass ' + (beat + 1) + '/2 serialized  (baseline: 1× pass)'
+            : '1× 128B sector · 32/32 threads  (baseline: 1× tx)'));
+      ctx.fillStyle = (isStrided || isDiv || (isBank && bankWay > 1)) ? C.orange : C.teal;
+      ctx.fillText(costLabel, lx, 11);
+
+      for (let i = 0; i < 32; i++) {
+        const x = lx + i * cw;
+        let fill = C.soft, stroke = C.hair;
+        if (isBank) {
+          if (bankWay > 1) {
+            fill = i === 0 ? C.orange : C.soft;
+            stroke = i === 0 ? C.orange : C.hair;
+          } else {
+            fill = C.teal; stroke = C.teal;
+          }
+        } else if (isStrided) {
+          const used = (i % 8 === 0);
+          fill = used ? C.orange : C.orangeFill;
+          stroke = used ? C.orange : C.hair;
+        } else {
+          fill = C.teal; stroke = C.teal;
+        }
+        ctx.fillStyle = fill;
+        if (!isStrided && !(isBank && bankWay > 1)) ctx.globalAlpha = 0.25 + 0.55 * pulse;
+        ctx.fillRect(x + 0.5, memY, cw - 1, memH);
+        ctx.globalAlpha = 1;
+        ctx.strokeStyle = stroke; ctx.lineWidth = 0.7;
+        ctx.strokeRect(x + 0.5, memY, cw - 1, memH);
+      }
+
+      const wy = 64;
+      ctx.fillStyle = C.muted; ctx.textAlign = 'right';
+      ctx.fillText('warp32', lx - 6, wy + 3);
+      ctx.textAlign = 'left';
+
+      for (let t = 0; t < 32; t++) {
+        const tx = lx + t * cw + cw / 2;
+        let active = true;
+        if (isDiv) active = (t % 2) === beat;
+        else if (isStrided) active = Math.floor(t / 4) === beat;
+        else if (isBank && bankWay > 1) active = (t % 8) === beat;
+
+        const bad = isDiv || isStrided || (isBank && bankWay > 1);
+        const col = bad ? C.orange : C.teal;
+
+        if (active) {
+          const targetX = (isBank && bankWay > 1)
+            ? (lx + cw / 2)
+            : (isStrided ? lx + ((t % 4) * 8) * cw + cw / 2 : tx);
+          ctx.strokeStyle = col;
+          ctx.globalAlpha = 0.3;
+          ctx.lineWidth = 1;
+          ctx.beginPath(); ctx.moveTo(targetX, memY + memH + 1); ctx.lineTo(tx, wy - 5); ctx.stroke();
+          ctx.globalAlpha = 0.4 + 0.6 * pulse;
+          ctx.fillStyle = col;
+          ctx.beginPath(); ctx.arc(tx, wy, 3.2 + 1.0 * pulse, 0, Math.PI * 2); ctx.fill();
+          ctx.globalAlpha = 1;
+        } else {
+          ctx.strokeStyle = C.border; ctx.lineWidth = 0.9;
+          ctx.beginPath(); ctx.arc(tx, wy, 2.3, 0, Math.PI * 2); ctx.stroke();
+        }
+      }
+
+      const memEff = isBank ? (1 / bankWay) : sectorUtil;
+      const laneEff = activeLanes / 32;
+      const roofFrac = Math.min(1, Math.log10(1 + (bn.arithIntensity || 0) * 4) / Math.log10(1 + 40));
+      drawBaselineGauges(96, [
+        {
+          label: isBank ? 'Bank' : 'Mem',
+          frac: memEff,
+          color: memEff >= 0.9 ? C.teal : C.orange,
+          textColor: memEff >= 0.9 ? C.teal : C.orange,
+          valueText: isBank
+            ? (bankWay === 1 ? '100% (1w)' : Math.round(memEff * 100) + '% (' + bankWay + 'w!)')
+            : (Math.round(memEff * 100) + '% (' + Math.round(1 / Math.max(0.03125, memEff)) + '× tx)')
+        },
+        {
+          label: 'Warp',
+          frac: laneEff,
+          color: laneEff >= 0.9 ? C.teal : C.orange,
+          textColor: laneEff >= 0.9 ? C.teal : C.orange,
+          valueText: activeLanes + '/32 (' + (isDiv ? '2× pass' : '1× pass') + ')'
+        },
+        {
+          label: 'Roof',
+          frac: roofFrac,
+          color: isCompute ? C.teal : C.blue,
+          textColor: isCompute ? C.teal : C.blue,
+          valueText: 'AI ' + (bn.arithIntensity != null ? bn.arithIntensity : 0) + (isCompute ? ' [Peak]' : ' [Mem]')
+        }
+      ]);
+      return;
+    }
+
+    // =========================================================================
+    // CPU VISUALIZER: 1D / AoS / 2D + 3-Axis Hardware Peak Baseline Gauges
+    // =========================================================================
     const is2D = pre.dims === 2;
     const isMap = pre.shape === 'map';
     const stride = dirty ? pre.strideElems : (post ? post.strideElems : pre.strideElems);
     const effLanes = dirty ? 1 : (post ? ((post.guardBranches > 0 && overlap) ? 1 : post.lanes) : 1);
+    const bn = (!dirty && post && post.bottleneck) ? post.bottleneck : { primary: 'mem-bw', arithIntensity: 0.25, gatherScatterOps: 0 };
+    const isGather = !dirty && bn.primary === 'gather-scatter';
     const isVec = !dirty && effLanes >= 8;
-    const accent = dirty ? C.blue : (isVec ? C.teal : C.orange);
-    const accentFill = dirty ? C.blueFill : (isVec ? C.tealFill : C.orangeFill);
+    const accent = dirty ? C.blue : (isGather ? C.orange : (isVec ? C.teal : C.orange));
+    const accentFill = dirty ? C.blueFill : (isGather ? C.orangeFill : (isVec ? C.tealFill : C.orangeFill));
 
-    // -----------------------------------------------------------------------
-    // 2D Mini-Grid Mode (Row-Major Horizontal Sweep vs Col-Major Vertical Jump)
-    // -----------------------------------------------------------------------
     if (is2D) {
-      const cols = 8, rows = 4;
-      const isColMajor = pre.layoutOrder === 'col';
-      const cellW = 18, cellH = 14, gapX = 2, gapY = 2;
-      const gridW = cols * (cellW + gapX) - gapX;
-      const gridX = 26, gridY = 22;
-
-      const totalSteps = isColMajor ? (cols * rows) : (isVec ? rows : cols * rows);
-      const beatDur = isVec && !isColMajor ? 0.45 : 0.18;
-      const tb = simTime / beatDur;
-      const cur = Math.floor(tb) % totalSteps;
-      const phase = tb - Math.floor(tb);
-      const pulse = Math.sin(phase * Math.PI);
+      const isCol = pre.layoutOrder === 'col';
+      const cols = 8, rows = 4, cw = 18, ch = 13, gx = 2, gy = 2;
+      const x0 = 44, y0 = 18;
+      const total = isCol ? 32 : (isVec ? 4 : 32);
+      const cur = Math.floor(simTime / (isVec && !isCol ? 0.45 : 0.16)) % total;
+      const pulse = Math.sin(((simTime / 0.45) % 1) * Math.PI);
 
       ctx.font = '700 9.5px monospace';
-      ctx.fillStyle = C.muted;
-      ctx.fillText((pre.inputs[0] || 'mat') + ' [4×8 · ' + (isColMajor ? 'col-jump' : 'row-seq') + ']', gridX, 13);
-
-      const actSet = new Set();
-      const pastSet = new Set();
-      if (!isColMajor && isVec) {
-        for (let r = 0; r <= cur; r++) {
-          for (let c = 0; c < cols; c++) {
-            const k = r * cols + c;
-            if (r === cur) actSet.add(k); else pastSet.add(k);
-          }
-        }
-      } else {
-        for (let s = 0; s <= cur; s++) {
-          const r = isColMajor ? (s % rows) : Math.floor(s / cols);
-          const c = isColMajor ? Math.floor(s / rows) : (s % cols);
-          const k = r * cols + c;
-          if (s === cur) actSet.add(k); else pastSet.add(k);
-        }
-      }
+      ctx.fillStyle = dirty ? C.blue : (isCol ? C.orange : C.teal);
+      ctx.fillText((pre.inputs && pre.inputs[0] ? pre.inputs[0] : 'mat') + ' [4×8]  ' + (isCol ? 'col-jump (baseline: row-seq)' : 'row-seq contiguous'), x0, 11);
 
       for (let r = 0; r < rows; r++) {
         for (let c = 0; c < cols; c++) {
-          const k = r * cols + c;
-          const x = gridX + c * (cellW + gapX);
-          const y = gridY + r * (cellH + gapY);
-          const hit = actSet.has(k);
-          const prev = pastSet.has(k);
-          ctx.fillStyle = hit ? accent : (prev ? accentFill : C.soft);
-          ctx.strokeStyle = hit ? accent : (isColMajor && prev ? C.orange : C.hair);
-          ctx.lineWidth = hit ? 1.4 : 0.8;
-          ctx.fillRect(x, y, cellW, cellH);
-          ctx.strokeRect(x, y, cellW, cellH);
+          const hit = (!isCol && isVec)
+            ? (r === cur)
+            : (isCol ? (r === cur % rows && c === Math.floor(cur / rows)) : (r === Math.floor(cur / cols) && c === cur % cols));
+          ctx.fillStyle = hit ? accent : (isCol ? C.orangeFill : C.soft);
+          ctx.strokeStyle = hit ? accent : C.hair;
+          ctx.fillRect(x0 + c * (cw + gx), y0 + r * (ch + gy), cw, ch);
+          ctx.strokeRect(x0 + c * (cw + gx), y0 + r * (ch + gy), cw, ch);
         }
       }
-
-      // Right side of 2D view: 8 lane dots (or uncompiled `?`) + output dot
-      const rx = gridX + gridW + 24;
-      const rw = W - rx - 12;
-      if (dirty) {
+      const rx = x0 + cols * (cw + gx) + 18;
+      const rw = W - rx - 10;
+      if (dirty || !post) {
         ctx.save();
-        ctx.fillStyle = C.blueFill;
-        ctx.strokeStyle = C.blue;
-        ctx.setLineDash([4, 3]);
-        ctx.beginPath(); ctx.roundRect(rx, 44, rw, 24, 12); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = C.blueFill; ctx.strokeStyle = C.blue; ctx.setLineDash([4, 3]);
+        ctx.beginPath(); ctx.roundRect(rx, 38, rw, 24, 12); ctx.fill(); ctx.stroke();
         ctx.setLineDash([]);
-        ctx.font = '700 9.5px monospace';
-        ctx.fillStyle = C.blue;
-        ctx.textAlign = 'center';
-        ctx.fillText('width ? — compile', rx + rw / 2, 59);
+        ctx.font = '700 9.5px monospace'; ctx.fillStyle = C.blue; ctx.textAlign = 'center';
+        ctx.fillText('width ? — compile', rx + rw / 2, 53);
         ctx.restore();
-      } else {
-        const dGap = Math.min(18, (rw - 12) / 7);
-        const startX = rx + (rw - dGap * 7) / 2;
-        ctx.font = '700 9.5px monospace';
-        ctx.fillStyle = C.muted;
-        ctx.textAlign = 'center';
-        ctx.fillText(effLanes + '× lanes', rx + rw / 2, 34);
-        for (let i = 0; i < 8; i++) {
-          const dx = startX + i * dGap;
-          const lit = i < effLanes;
-          if (lit) {
-            ctx.fillStyle = accent;
-            ctx.globalAlpha = 0.35 + 0.65 * pulse;
-            ctx.beginPath(); ctx.arc(dx, 56, 4.6 + 1.4 * pulse, 0, Math.PI * 2); ctx.fill();
-            ctx.globalAlpha = 1;
-          } else {
-            ctx.strokeStyle = C.border;
-            ctx.lineWidth = 1.1;
-            ctx.beginPath(); ctx.arc(dx, 56, 3.5, 0, Math.PI * 2); ctx.stroke();
-          }
-        }
-        ctx.fillStyle = accentFill;
-        ctx.strokeStyle = accent;
-        ctx.lineWidth = 1.4;
-        ctx.beginPath(); ctx.roundRect(rx + 18, 76, rw - 36, 20, 10); ctx.fill(); ctx.stroke();
-        ctx.fillStyle = C.navy;
-        ctx.fillText(pre.output || 'out', rx + rw / 2, 89);
-        ctx.textAlign = 'left';
+        return;
       }
-      return;
-    }
-
-    // -----------------------------------------------------------------------
-    // 1D Tape Mode (32 cells = 2× 64B cache lines)
-    // -----------------------------------------------------------------------
-    const N = 32;
-    const lx = 26, rx = 6;
-    const tw = W - lx - rx;
-    const gap = 6;
-    const clW = (tw - gap) / 2;
-    const cw = clW / 16;
-    const cxOf = i => lx + (i < 16 ? 0 : clW + gap) + (i % 16) * cw;
-
-    const steps = isVec ? (isMap ? 4 : 5) : Math.max(1, Math.ceil(N / stride));
-    const beatDur = dirty ? 0.32 : (isVec ? 0.42 : (stride > 1 ? 0.44 : 0.22));
-    const tb = simTime / beatDur;
-    const cur = Math.floor(tb) % steps;
-    const phase = tb - Math.floor(tb);
-    const isMerge = !dirty && !isMap && isVec && cur === 4;
-
-    const act = [];
-    const past = new Set();
-    if (!isMerge) {
-      for (let b = 0; b <= cur; b++) {
-        for (let l = 0; l < effLanes; l++) {
-          const idx = (b * effLanes + l) * stride;
-          if (idx < N) {
-            if (b === cur) act.push(idx);
-            else past.add(idx);
-          }
+      const dGap = Math.min(18, (rw - 12) / 7);
+      const bx = rx + (rw - dGap * 7) / 2;
+      ctx.textAlign = 'center'; ctx.fillStyle = C.muted;
+      ctx.fillText('AVX2 ' + effLanes + '/8', rx + rw / 2, 34);
+      for (let i = 0; i < 8; i++) {
+        if (i < effLanes) {
+          ctx.fillStyle = accent; ctx.globalAlpha = 0.35 + 0.65 * pulse;
+          ctx.beginPath(); ctx.arc(bx + i * dGap, 54, 4.5 + 1.2 * pulse, 0, Math.PI * 2); ctx.fill(); ctx.globalAlpha = 1;
+        } else {
+          ctx.strokeStyle = C.border; ctx.beginPath(); ctx.arc(bx + i * dGap, 54, 3.2, 0, Math.PI * 2); ctx.stroke();
         }
       }
-    } else {
-      for (let i = 0; i < N; i++) past.add(i);
-    }
-    const actSet = new Set(act);
-
-    function tape(y, h, lbl, col, waste) {
-      ctx.font = '700 9.5px monospace';
-      ctx.fillStyle = C.muted;
-      ctx.textAlign = 'right';
-      ctx.fillText(lbl, lx - 6, y + h / 2 + 3.5);
       ctx.textAlign = 'left';
+    } else {
+      const N = 32, lx = 44, tw = W - lx - 10, gap = 6, clW = (tw - gap) / 2, cw = clW / 16;
+      const cxOf = i => lx + (i < 16 ? 0 : clW + gap) + (i % 16) * cw;
+      const effStepLanes = isGather ? 4 : effLanes;
+      const steps = isGather ? 2 : (isVec ? (isMap ? 4 : 5) : Math.max(1, Math.ceil(N / Math.max(1, stride))));
+      const beatDur = dirty ? 0.32 : (isVec ? 0.42 : 0.24);
+      const tb = simTime / beatDur;
+      const cur = Math.floor(tb) % steps;
+      const phase = tb - Math.floor(tb);
+      const pulse = Math.sin(phase * Math.PI);
+      const isMerge = !dirty && !isMap && isVec && !isGather && cur === 4;
 
+      const act = [];
+      if (!isMerge) {
+        for (let lIdx = 0; lIdx < effStepLanes; lIdx++) {
+          const idx = isGather ? (lIdx * 8 + cur * 4) : (cur * effStepLanes + lIdx) * Math.max(1, stride);
+          if (idx < N) act.push(idx);
+        }
+      }
+      const actSet = new Set(act);
+
+      ctx.font = '700 9.5px monospace';
+      if (dirty || !post) {
+        ctx.fillStyle = C.blue;
+        ctx.fillText('PRE · ' + pre.shape + ' · stride ' + pre.strideBytes + 'B' + (pre.layoutOrder === 'aos' ? ' (AoS)' : ''), lx, 11);
+      } else {
+        ctx.fillStyle = (isGather || stride > 1 || !isVec) ? C.orange : C.teal;
+        const topNote = isGather
+          ? 'AoS ' + post.stepBytes + 'B stride · gather/perm ×' + (bn.gatherScatterOps || 0) + '  (baseline: 0)'
+          : (stride > 1
+            ? 'stride ' + post.stepBytes + 'B · ' + Math.round((1 - (post.cacheUtil || 0.125)) * 100) + '% line wasted  (baseline: 4B)'
+            : (isVec
+              ? '64B contiguous · ' + effLanes + '/8 AVX2  (baseline: 8/8)'
+              : 'scalar 1/8 · 7 lanes idle  (baseline: 8/8)'));
+        ctx.fillText(topNote, lx, 11);
+      }
+
+      ctx.fillStyle = C.muted; ctx.textAlign = 'right';
+      ctx.fillText('64B×2', lx - 6, 30); ctx.textAlign = 'left';
       for (let c = 0; c < 2; c++) {
         const bx = lx + c * (clW + gap);
-        const hit = act.some(i => Math.floor(i / 16) === c) || [...past].some(i => Math.floor(i / 16) === c);
-        ctx.fillStyle = hit && waste ? C.orangeFill : C.soft;
-        ctx.fillRect(bx, y, clW, h);
-        ctx.strokeStyle = hit && waste ? C.orange : C.hair;
-        ctx.lineWidth = 0.8;
-        ctx.strokeRect(bx, y, clW, h);
+        ctx.fillStyle = (stride > 1 || isGather) ? C.orangeFill : C.soft;
+        ctx.strokeStyle = (stride > 1 || isGather) ? C.orange : C.hair;
+        ctx.fillRect(bx, 18, clW, 15); ctx.strokeRect(bx, 18, clW, 15);
       }
       for (let i = 0; i < N; i++) {
-        const x = cxOf(i);
-        if (actSet.has(i)) {
-          ctx.fillStyle = col;
-          ctx.fillRect(x + 0.6, y + 1, cw - 1.2, h - 2);
-        } else if (past.has(i)) {
-          ctx.fillStyle = col;
-          ctx.globalAlpha = 0.28;
-          ctx.fillRect(x + 0.6, y + 2, cw - 1.2, h - 4);
-          ctx.globalAlpha = 1;
-        }
+        if (actSet.has(i)) { ctx.fillStyle = accent; ctx.fillRect(cxOf(i) + 0.6, 19, cw - 1.2, 13); }
       }
-    }
 
-    const inputs = pre.inputs && pre.inputs.length ? pre.inputs.slice(0, 2) : ['a'];
-    const inH = inputs.length > 1 ? 11 : 14;
-    tape(6, inH, inputs[0], dirty ? C.blue : (isVec ? C.blue : C.orange), stride > 1);
-    let inBot = 6 + inH;
-    if (inputs.length > 1) {
-      tape(21, inH, inputs[1], C.plum, stride > 1);
-      inBot = 21 + inH;
-    }
-
-    const midY = 62;
-    const dotGap = 24;
-    const bankW = dotGap * 7;
-    const bankX = lx + (tw - bankW) / 2;
-    const pulse = Math.sin(Math.min(1, Math.max(0, (phase - 0.15) / 0.7)) * Math.PI);
-
-    if (dirty) {
-      const bw = 206, bh = 22;
-      const bx = lx + (tw - bw) / 2;
-      ctx.save();
-      ctx.fillStyle = C.blueFill;
-      ctx.strokeStyle = C.blue;
-      ctx.lineWidth = 1.2;
-      ctx.setLineDash([4, 3]);
-      ctx.beginPath(); ctx.roundRect(bx, midY - bh / 2, bw, bh, 11); ctx.fill(); ctx.stroke();
-      ctx.setLineDash([]);
-      ctx.font = '700 10px monospace';
-      ctx.fillStyle = C.blue;
-      ctx.textAlign = 'center';
-      ctx.fillText('width ? — compile to observe', lx + tw / 2, midY + 3.5);
-      ctx.restore();
-      if (act.length) {
-        const sx = cxOf(act[0]) + cw / 2;
-        const py = inBot + (midY - 12 - inBot) * Math.min(1, phase * 1.4);
-        ctx.strokeStyle = C.blue;
-        ctx.globalAlpha = 0.25;
-        ctx.beginPath(); ctx.moveTo(sx, inBot + 1); ctx.lineTo(sx, midY - 12); ctx.stroke();
-        ctx.globalAlpha = 0.9;
-        ctx.fillStyle = C.blue;
-        ctx.beginPath(); ctx.arc(sx, py, 2.2, 0, Math.PI * 2); ctx.fill();
-        ctx.globalAlpha = 1;
+      const midY = 64, dGap = 24, bankX = lx + (tw - dGap * 7) / 2;
+      if (dirty || !post) {
+        const bw = 216, bh = 22, bx = lx + (tw - bw) / 2;
+        ctx.save();
+        ctx.fillStyle = C.blueFill; ctx.strokeStyle = C.blue; ctx.lineWidth = 1.2; ctx.setLineDash([4, 3]);
+        ctx.beginPath(); ctx.roundRect(bx, midY - bh / 2, bw, bh, 11); ctx.fill(); ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.font = '700 10px monospace'; ctx.fillStyle = C.blue; ctx.textAlign = 'center';
+        ctx.fillText('width ? — compile to observe', lx + tw / 2, midY + 3.5);
+        ctx.restore();
+        return;
       }
-    } else {
-      if (post && post.guardBranches > 0) {
+
+      ctx.fillStyle = C.muted; ctx.textAlign = 'right';
+      ctx.fillText('avx2', lx - 6, midY + 3); ctx.textAlign = 'left';
+      if (post.guardBranches > 0) {
         const gx = lx + 12;
         ctx.fillStyle = overlap ? C.orange : C.plum;
         ctx.beginPath();
         ctx.moveTo(gx, midY - 5); ctx.lineTo(gx + 5, midY); ctx.lineTo(gx, midY + 5); ctx.lineTo(gx - 5, midY);
         ctx.closePath(); ctx.fill();
       }
-      if (post && (post.hasFma || post.hasBranchlessMask)) {
-        ctx.font = '700 9px monospace';
-        ctx.fillStyle = C.plum;
-        ctx.textAlign = 'right';
-        ctx.fillText(post.hasFma ? 'FMA' : 'MASK', W - 8, midY + 3);
-        ctx.textAlign = 'left';
+      if (post.hasFma || post.hasBranchlessMask) {
+        ctx.font = '700 9px monospace'; ctx.fillStyle = C.plum; ctx.textAlign = 'right';
+        ctx.fillText(post.hasFma ? 'FMA' : 'MASK', W - 8, midY + 3); ctx.textAlign = 'left';
       }
       act.forEach((idx, li) => {
         if (li >= 8) return;
-        const sx = cxOf(idx) + cw / 2;
-        const dx = bankX + li * dotGap;
-        const py = inBot + (midY - 8 - inBot) * Math.min(1, phase * 1.4);
-        const px = sx + (dx - sx) * Math.min(1, phase * 1.4);
-        ctx.strokeStyle = accent;
-        ctx.globalAlpha = 0.22;
-        ctx.lineWidth = 1;
-        ctx.beginPath(); ctx.moveTo(sx, inBot + 1); ctx.lineTo(dx, midY - 7); ctx.stroke();
-        ctx.globalAlpha = 0.9;
-        ctx.fillStyle = accent;
-        ctx.beginPath(); ctx.arc(px, py, 2.2, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = accent; ctx.globalAlpha = 0.35;
+        ctx.beginPath(); ctx.moveTo(cxOf(idx) + cw / 2, 34); ctx.lineTo(bankX + li * dGap, midY - 7); ctx.stroke();
         ctx.globalAlpha = 1;
       });
       for (let i = 0; i < 8; i++) {
-        const dx = bankX + i * dotGap;
         const lit = i < effLanes;
         const col = isMerge ? C.plum : accent;
         if (lit) {
-          ctx.fillStyle = col;
-          ctx.globalAlpha = 0.35 + 0.65 * pulse;
-          ctx.beginPath(); ctx.arc(dx, midY, 5 + 1.8 * pulse, 0, Math.PI * 2); ctx.fill();
-          ctx.globalAlpha = 1;
+          ctx.fillStyle = col; ctx.globalAlpha = 0.35 + 0.65 * pulse;
+          ctx.beginPath(); ctx.arc(bankX + i * dGap, midY, 4.8 + 1.4 * pulse, 0, Math.PI * 2); ctx.fill(); ctx.globalAlpha = 1;
         } else {
-          ctx.strokeStyle = C.border;
-          ctx.lineWidth = 1.2;
-          ctx.beginPath(); ctx.arc(dx, midY, 3.8, 0, Math.PI * 2); ctx.stroke();
+          ctx.strokeStyle = C.border; ctx.beginPath(); ctx.arc(bankX + i * dGap, midY, 3.4, 0, Math.PI * 2); ctx.stroke();
         }
       }
     }
 
-    const outY = 92;
-    if (isMap) {
-      tape(outY, 14, pre.output || 'out', accent, false);
-    } else {
-      const mx = lx + tw / 2;
-      const cy = outY + 7;
-      const oCol = isMerge ? C.plum : accent;
-      const oBg = isMerge ? C.plumFill : accentFill;
-      ctx.fillStyle = oBg;
-      ctx.strokeStyle = oCol;
-      ctx.lineWidth = 1.6;
-      ctx.beginPath(); ctx.arc(mx, cy, 10 + (isMerge || !isVec ? 1.5 * pulse : 0), 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-      ctx.font = '700 8.5px monospace';
-      ctx.fillStyle = C.navy;
-      ctx.textAlign = 'center';
-      ctx.fillText(pre.output || 'acc', mx, cy + 3);
-      ctx.textAlign = 'left';
+    // Bottom 3-Axis Hardware Peak Baseline Gauges (CPU POST)
+    if (!dirty && post) {
+      const cacheUtil = post.cacheUtil != null ? post.cacheUtil : 1;
+      const ai = bn.arithIntensity != null ? bn.arithIntensity : 0.25;
+      const cleanEff = isGather ? Math.max(0.08, 1 / (1 + (bn.gatherScatterOps || 0) / 4)) : Math.min(1, ai / 1.5);
+      drawBaselineGauges(96, [
+        {
+          label: 'Cache',
+          frac: cacheUtil,
+          color: cacheUtil >= 0.9 ? C.teal : C.orange,
+          textColor: cacheUtil >= 0.9 ? C.teal : C.orange,
+          valueText: Math.round(cacheUtil * 100) + '% (s' + stride + ')'
+        },
+        {
+          label: 'SIMD',
+          frac: effLanes / 8,
+          color: effLanes >= 8 && !isGather ? C.teal : C.orange,
+          textColor: effLanes >= 8 && !isGather ? C.teal : C.orange,
+          valueText: effLanes + '/8' + (isGather ? ' (gather!)' : (post.guardBranches > 0 && overlap ? ' (alias!)' : ''))
+        },
+        {
+          label: isGather ? 'Clean' : 'Roof',
+          frac: cleanEff,
+          color: isGather ? C.orange : (ai >= 0.5 ? C.teal : C.blue),
+          textColor: isGather ? C.orange : (ai >= 0.5 ? C.teal : C.blue),
+          valueText: isGather ? ('tax ×' + (bn.gatherScatterOps || 0)) : ('AI ' + ai + ' F/B')
+        }
+      ]);
     }
   }
 
-  return { drawMicroScope };
+  return { SCOPE_WIDTH, SCOPE_HEIGHT, drawMicroScope };
 });

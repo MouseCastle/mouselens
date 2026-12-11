@@ -1,7 +1,7 @@
 /**
  * mouselens · MSVC Post-Compile Adapter (`cl.exe /O2 /arch:AVX2 /Qvec-report:2 /FAs`)
  * Maps each loop by exact source line number (`; Line N :` in .asm & `(N) : info C5001/C5002`)
- * so a single function containing multiple independent loops gets exact per-loop POST facts.
+ * and derives strictly mechanical bottleneck metrics from emitted x86-64/AVX2 instructions.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -54,23 +54,60 @@ function parseProcLoopsByLine(procText) {
         j++;
         break;
       }
-      if (loopBody.length >= 28) break;
+      if (loopBody.length >= 60) break;
     }
 
     // Inspect instructions inside this loop block
     const hasYmm = loopBody.some(l => /\bymm\d+\b/i.test(l));
     const hasPackedXmm = !hasYmm && loopBody.some(l => /\bv?(?:add|mul|sub|max|min|fmadd|movu)ps\s+xmm/i.test(l));
-    const hasFma = loopBody.some(l => /\bvfmadd/i.test(l));
-    const hasBranchlessMask = loopBody.some(l => /\b(?:vmaxps|vminps|vblendvps|vcmp|vpmax)/i.test(l));
-    const hasScalarBranch = loopBody.some(l => /\b(?:v?u?comiss|v?u?comisd)\b/i.test(l));
-    const hasGather = loopBody.some(l => /\bvgather/i.test(l));
-
     const regBits = hasYmm ? 256 : (hasPackedXmm ? 128 : 32);
     const lanes = regBits / 32;
+
+    // Mechanical instruction counters for bottleneck derivation
+    let vecFlops = 0;
+    let scalarFlops = 0;
+    let memTouchOps = 0;
+    let gatherScatterOps = 0;
+    let stackSpills = 0;
+    let hasFma = false;
+    let hasBranchlessMask = false;
+    let hasScalarBranch = false;
+    let hasGather = false;
+
+    for (const ln of loopBody) {
+      if (/\bvfmadd\d*ps\s+ymm/i.test(ln)) { vecFlops += 16; hasFma = true; }
+      else if (/\bv(?:add|mul|sub|div|max|min)ps\s+ymm/i.test(ln)) { vecFlops += 8; }
+      else if (/\bv(?:add|mul|sub|div)ps\s+xmm/i.test(ln)) { vecFlops += 4; }
+      else if (/\bvfmadd\d*ss\b/i.test(ln)) { scalarFlops += 2; hasFma = true; }
+      else if (/\bv?(?:add|mul|sub|div|max|min)ss\b/i.test(ln)) { scalarFlops += 1; }
+
+      if (/\b(?:vinsertps|vgather|vscatter|vpermilps|vperm2f128|vunpckhps|vunpcklps|vinsertf128|vextractf128)\b/i.test(ln)) {
+        gatherScatterOps++;
+        if (/\bvgather/i.test(ln)) hasGather = true;
+      }
+      if (/\b(?:vcmp|vblend|vmaxps|vminps|vandps|vpmax)/i.test(ln)) hasBranchlessMask = true;
+      if (/\b(?:v?u?comiss|v?u?comisd)\b/i.test(ln)) hasScalarBranch = true;
+      if (/\[rsp\b/i.test(ln)) stackSpills++;
+      if (/\b(?:YMMWORD|XMMWORD|DWORD|QWORD)\s+PTR\b/i.test(ln) && !/\[rsp\b/i.test(ln)) memTouchOps++;
+    }
+
+    // Detect serial scalar dependency chain (`vaddss xmm0, xmm0` / `vaddss xmm1, xmm0`)
+    let depChain = 0;
+    let prevDst = null;
+    for (const ln of loopBody) {
+      const dm = ln.match(/^v?(?:add|mul|fmadd\d*)ss\s+(xmm\d+),\s*(xmm\d+)/i);
+      if (dm) {
+        if (dm[1].toLowerCase() === dm[2].toLowerCase() || (prevDst && dm[2].toLowerCase() === prevDst)) {
+          depChain++;
+        }
+        prevDst = dm[1].toLowerCase();
+      }
+    }
 
     const addIter = loopBody.find(l => /^\badd\s+r\w+,\s*(\d+)/i.test(l));
     const leaStep = loopBody.find(l => /^\blea\s+r\w+,\s*QWORD PTR \[r\w+\+(\d+)\]/i.test(l));
     const fpOps = loopBody.filter(l => /^\bv?(?:add|mul|sub|div|fmadd\d*)(?:ps|ss|pd|sd)\b/i.test(l)).length;
+    const totalFlops = vecFlops + scalarFlops;
 
     const elemsPerIter = addIter ? parseInt(addIter.match(/,\s*(\d+)/)[1], 10) : Math.max(1, fpOps * lanes);
     const bytesPerIter = leaStep ? parseInt(leaStep.match(/\+(\d+)\]/)[1], 10) : elemsPerIter * 4;
@@ -91,13 +128,18 @@ function parseProcLoopsByLine(procText) {
       unroll,
       elemsPerIter,
       stepBytes,
+      totalFlops,
+      memTouchOps,
+      gatherScatterOps,
+      depChain,
+      stackSpills,
       hasFma,
       hasBranchlessMask,
       hasScalarBranch,
       hasGather,
       guardBranches: localGuards || (asmLoops.length === 0 ? totalProcGuardBranches : 0),
       hasHorizontalMerge: epilogueLines.length > 0,
-      hotLoopAsm: loopBody,
+      hotLoopAsm: loopBody.slice(0, 28),
       epilogueAsm: epilogueLines
     });
     i = j - 1;
@@ -144,14 +186,46 @@ export function compileWithMsvc(srcFile, workDir, profileName, extraFlags = []) 
   };
 }
 
+function classifyCpuBottleneck({ loopEntry, best, cacheUtil }) {
+  const flops = Math.max(1, best?.totalFlops || 1);
+  const elemBytes = loopEntry.preCompile.elemBytes || 4;
+  const memStreams = Math.max(1, (loopEntry.preCompile.inputs.length || 1) + (loopEntry.preCompile.shape === 'map' ? 1 : 0));
+  const usefulBytesPerIter = (best?.elemsPerIter || 1) * elemBytes * memStreams;
+  const effectiveTransferredBytes = usefulBytesPerIter / Math.max(0.0625, cacheUtil);
+  const arithIntensity = Number((flops / Math.max(1, effectiveTransferredBytes)).toFixed(3));
+
+  const gatherScatterOps = best?.gatherScatterOps || 0;
+  const depChain = best?.depChain || 0;
+  const stackSpills = best?.stackSpills || 0;
+  const lanes = best?.lanes || 1;
+
+  // Strictly mechanical bottleneck classification (zero subjectivity)
+  let primary = 'mem-bw';
+  if (gatherScatterOps >= 4) primary = 'gather-scatter';
+  else if (cacheUtil < 0.5) primary = 'cache-waste';
+  else if (depChain >= 2 && lanes === 1) primary = 'latency-chain';
+  else if (stackSpills > 0) primary = 'reg-spill';
+  else if (arithIntensity >= 1.5) primary = 'compute';
+
+  return {
+    primary,
+    arithIntensity,
+    memUtil: cacheUtil,
+    gatherScatterOps,
+    depChain,
+    stackSpills,
+    occupancyPct: null
+  };
+}
+
 export function matchLoopPost(loopEntry, buildResult) {
   const [lStart, lEnd] = loopEntry.source.loopLines;
   const innerLine = loopEntry.source.innerLoopLine;
 
-  // Find vectorizer report on innerLine first, then any line inside [lStart, lEnd]
+  // Find vectorizer report on innerLine first, then search innermost-first inside [lStart, lEnd]
   let vec = buildResult.vecByLine.get(innerLine) || null;
   if (!vec) {
-    for (let ln = lStart; ln <= lEnd; ln++) {
+    for (let ln = lEnd; ln >= lStart; ln--) {
       if (buildResult.vecByLine.has(ln)) { vec = buildResult.vecByLine.get(ln); break; }
     }
   }
@@ -170,8 +244,10 @@ export function matchLoopPost(loopEntry, buildResult) {
     best = proc.asmLoops[0];
   }
 
+  const elemBytes = loopEntry.preCompile.elemBytes || 4;
+
   if (!best) {
-    // Honest uncertainty: loop was fused, unrolled away, or eliminated
+    const cacheUtil = computeMemUtil(loopEntry.preCompile.strideElems, elemBytes, 64);
     return {
       status: 'unmatched',
       compiler: buildResult.compiler,
@@ -183,23 +259,25 @@ export function matchLoopPost(loopEntry, buildResult) {
       elemsPerIter: 1,
       stepBytes: loopEntry.preCompile.strideBytes,
       strideElems: loopEntry.preCompile.strideElems,
-      cacheUtil: computeMemUtil(loopEntry.preCompile.strideElems, loopEntry.preCompile.elemBytes, 64),
+      cacheUtil,
       guardBranches: 0,
       hasFma: false,
       hasBranchlessMask: false,
       hasHorizontalMerge: false,
       hotLabel: 'unmatched',
       hotLoopAsm: [],
-      epilogueAsm: []
+      epilogueAsm: [],
+      bottleneck: classifyCpuBottleneck({ loopEntry, best: null, cacheUtil })
     };
   }
 
-  // If MSVC used symbolic column-major register stride (`lea rax, [rax + rdx*4]`), preserve symbolic stride
-  const strideElems = loopEntry.preCompile.symbolicStride
+  // Preserve symbolic col-major stride or AoS struct stride when register/element offsets hide it in `lea`
+  const preservePreStride = loopEntry.preCompile.symbolicStride || loopEntry.preCompile.layoutOrder === 'aos';
+  const strideElems = preservePreStride
     ? loopEntry.preCompile.strideElems
-    : Math.max(1, Math.round(best.stepBytes / loopEntry.preCompile.elemBytes));
-  const stepBytes = loopEntry.preCompile.symbolicStride ? strideElems * loopEntry.preCompile.elemBytes : best.stepBytes;
-  const cacheUtil = computeMemUtil(strideElems, loopEntry.preCompile.elemBytes, 64);
+    : Math.max(1, Math.round(best.stepBytes / elemBytes));
+  const stepBytes = preservePreStride ? strideElems * elemBytes : best.stepBytes;
+  const cacheUtil = computeMemUtil(strideElems, elemBytes, 64);
 
   return {
     status: 'observed',
@@ -219,6 +297,7 @@ export function matchLoopPost(loopEntry, buildResult) {
     hasHorizontalMerge: best.hasHorizontalMerge,
     hotLabel: best.hotLabel,
     hotLoopAsm: best.hotLoopAsm,
-    epilogueAsm: best.epilogueAsm
+    epilogueAsm: best.epilogueAsm,
+    bottleneck: classifyCpuBottleneck({ loopEntry, best, cacheUtil })
   };
 }

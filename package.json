@@ -1,9 +1,9 @@
 {
   "name": "mouselens",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "Code-to-hardware visual execution inspector: mechanical Pre-Compile (AST) vs Post-Compile (ASM) micro-scope for C/C++ (and future GPU kernels).",
+  "description": "Code-to-hardware visual execution inspector: mechanical Pre-Compile (AST) vs Post-Compile (MSVC AVX2 / CUDA nvcc) micro-scope with 3-axis hardware peak baselines.",
   "bin": {
     "mouselens": "./packages/cli/mouselens.mjs",
     "mlens": "./packages/cli/mouselens.mjs"
@@ -11,7 +11,11 @@
   "scripts": {
     "test": "node --test test/mouselens.test.mjs",
     "serve": "node packages/cli/mouselens.mjs serve examples/kernels.cpp",
-    "analyze": "node packages/cli/mouselens.mjs analyze examples/kernels.cpp"
+    "serve:cuda": "node packages/cli/mouselens.mjs serve examples/kernels_cuda.cu",
+    "analyze": "node packages/cli/mouselens.mjs analyze examples/kernels.cpp",
+    "analyze:complex": "node packages/cli/mouselens.mjs analyze examples/kernels_complex.cpp",
+    "analyze:cuda": "node packages/cli/mouselens.mjs analyze examples/kernels_cuda.cu",
+    "bump": "node scripts/bump-version.mjs"
   },
   "engines": {
     "node": ">=18.0.0"

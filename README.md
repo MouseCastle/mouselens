@@ -1,8 +1,8 @@
 # mouselens
 
-**Mechanical Pre-Compile (AST) vs. Post-Compile (ASM) visual execution inspector for C/C++ — zero-prose hover micro-scope + VS Code extension.**
+**Mechanical Pre-Compile (AST) vs. Post-Compile (MSVC AVX2 / CUDA `nvcc`) visual execution inspector — zero-prose hover micro-scope, hardware-peak baseline gauges, and VS Code extension.**
 
-`mouselens` separates what your loop **mechanically says before compilation** (`PRE`: shape, stride, dimensions, dependency, `__restrict`) from what the compiler **actually emitted after compilation** (`POST`: SIMD width, byte step, unroll factor, alias guards, vectorizer codes) — with zero subjective guesses and zero prose essays.
+`mouselens` separates what your code **mechanically says before compilation** (`PRE`: shape, stride, 2D/3D loop order, AoS struct stride, CUDA bank geometry) from what the compiler **actually emitted after compilation** (`POST`: AVX2 lane width, gather/scatter tax, alias guards, vectorizer codes, or CUDA registers, occupancy, sector/bank utilization, warp divergence) — calibrated against 100% hardware-peak baselines with zero subjective guesses and zero prose essays.
 
 ## Architecture
 
@@ -10,40 +10,47 @@
 mouselens/
 ├── packages/
 │   ├── core/               # Pure Node ESM engine (zero VS Code deps)
-│   │   ├── ir.mjs          # Target-agnostic Hardware-Execution IR v0.2 (CPU + GPU-ready)
-│   │   ├── pre-ast.mjs     # Mechanical multi-loop & 2D nested-loop C/C++ parser
+│   │   ├── ir.mjs          # Hardware-Execution IR v0.3 (CPU SIMD + CUDA GPU SM)
+│   │   ├── pre-ast.mjs     # Mechanical C/C++ (multi-loop, 3D nest, AoS) & CUDA parser
 │   │   └── adapters/
-│   │       └── msvc.mjs    # Real MSVC cl.exe (/O2 /arch:AVX2 /Qvec-report:2 /FAs)
+│   │       ├── msvc.mjs    # Real MSVC cl.exe (/O2 /arch:AVX2 /Qvec-report:2 /FAs) + bottleneck
+│   │       └── cuda.mjs    # Real CUDA nvcc (-cubin -Xptxas -v + -ptx -lineinfo) + bottleneck
 │   ├── viz/
-│   │   ├── micro-scope.js  # Shared 30fps low-cost Canvas renderer (1D tape + 2D grid)
+│   │   ├── micro-scope.js  # Shared 30fps Canvas renderer (CPU 1D/AoS/2D + GPU Warp/Bank + 3-axis baseline)
 │   │   └── micro-svg.mjs   # Zero-JS SMIL Animated SVG generator for VS Code Hover
 │   ├── cli/
-│   │   └── mouselens.mjs   # `analyze` CLI & `serve` local live-compile server
+│   │   └── mouselens.mjs   # `analyze` CLI & `serve` local live-compile server (.cpp & .cu)
 │   └── vscode/             # VS Code Extension (Inline Badges + Hover SVG + Side Webview)
-├── examples/kernels.cpp    # Single-loop, multi-loop FMA+ReLU, and 2D row/col kernels
-└── test/mouselens.test.mjs # End-to-end regression suite (`npm test`)
+├── examples/
+│   ├── kernels.cpp         # Base single-loop, multi-loop FMA+ReLU, and 2D row/col kernels
+│   ├── kernels_complex.cpp # 3D MatMul (ijk/ikj/rowptr), AoS vs SoA gather trap, 1D stencil
+│   └── kernels_cuda.cu     # Coalesced, strided, warp divergence, 32-way bank conflict vs padded, FMA peak
+└── test/mouselens.test.mjs # End-to-end CPU + CUDA regression suite (`npm test`)
 ```
 
 ## Quick Start
 
 ```bash
-# Run full test suite (PRE AST, real MSVC POST, Animated SVG, live API, VS Code syntax)
+# Run full test suite (PRE AST, real MSVC POST, complex CPU + CUDA nvcc, SVG, live API, VS Code syntax)
 npm test
 
-# Inspect all loops in a C++ file from the CLI
+# Inspect CPU or CUDA kernels from the CLI
 npm run analyze
+npm run analyze:complex
+npm run analyze:cuda
 
-# Launch standalone browser micro-scope with live MSVC compilation (http://127.0.0.1:4173)
+# Launch standalone browser micro-scope with live compilation (http://127.0.0.1:4173)
 npm run serve
+npm run serve:cuda
 ```
 
 ### Testing in VS Code
-Open `packages/vscode` in VS Code and press `F5` (Run Extension Development Host), then open `examples/kernels.cpp`:
-- Edit any `for` loop → inline badge updates in **0 ms** (`PRE · s4 · compile`) with neutral `?` width until compiled.
-- Hover any `for` loop → animated SVG tooltip + `[⚡ Compile]` link.
-- Open the **mouselens** sidebar view → cursor-synced 30fps live Canvas micro-scope.
+Open `packages/vscode` in VS Code and press `F5` (Run Extension Development Host), then open any file under `examples/`:
+- Edit any C/C++ `for` loop or CUDA `__global__` kernel → inline badge updates in **0 ms** (`PRE · ... · compile`) with neutral `?` width until compiled.
+- Hover any loop or kernel → animated SVG tooltip with 3-axis hardware peak baseline gauges (`Cache/SIMD/Clean-Roof` or `Mem-Bank/Warp/Roof`) + `[⚡ Compile]` link.
+- Open the **mouselens** sidebar view → cursor-synced 30fps live Canvas micro-scope with `/fp:precise ↔ /fp:fast`, `alias`, and `ASM/PTX` toggles.
 
 ## Roadmap
 - Clang / GCC adapter (`-O3 -S -g -fsave-optimization-record` + optional `llvm-mca`)
-- Tree-sitter C/C++ WASM grammar upgrade for full macro/template AST coverage
-- GPU / CUDA adapter (`nvcc --ptxas-options=-v` PTX/SASS: coalescing, 32-bank conflicts, warp divergence)
+- Tree-sitter C/C++/CUDA WASM grammar upgrade for full macro/template AST coverage
+- Multi-architecture CUDA profiles (`sm_80`, `sm_86`, `sm_89`, `sm_90`) & SASS disassembly view

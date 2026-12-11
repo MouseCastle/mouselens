@@ -1,23 +1,34 @@
 /**
  * mouselens · Core Entrypoint
- * Exposes `analyzePre(srcText)` (0ms, zero compiler) and `analyzePost(srcText, opts)` (real MSVC).
+ * Exposes `analyzePre(srcText)` (0ms, zero compiler) and `analyzePost(srcText, opts)`
+ * auto-dispatching MSVC (C/C++ CPU SIMD) and CUDA `nvcc`/`ptxas` (GPU SIMT/Warp).
  */
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { IR_SCHEMA_VERSION, TARGET_PROFILES } from './ir.mjs';
-import { parsePreCompile } from './pre-ast.mjs';
+import { IR_SCHEMA_VERSION, TARGET_PROFILES, detectTargetKind } from './ir.mjs';
+import { parsePreCompile, parseCudaPreCompile } from './pre-ast.mjs';
 import { compileWithMsvc, matchLoopPost } from './adapters/msvc.mjs';
+import { compileWithCuda, matchCudaKernelPost, hasNvcc } from './adapters/cuda.mjs';
 
-export { parsePreCompile } from './pre-ast.mjs';
-export { IR_SCHEMA_VERSION, TARGET_PROFILES, hashSource, computeMemUtil } from './ir.mjs';
+export { parsePreCompile, parseCudaPreCompile } from './pre-ast.mjs';
+export { hasNvcc } from './adapters/cuda.mjs';
+export { IR_SCHEMA_VERSION, TARGET_PROFILES, hashSource, computeMemUtil, isCudaFile, detectTargetKind } from './ir.mjs';
 
-export function analyzePre(srcText, { fileName = 'kernels.cpp', targetProfile = 'cpu-x86-avx2' } = {}) {
-  const parsed = parsePreCompile(srcText, fileName);
+export function analyzePre(srcText, { fileName = 'kernels.cpp', targetProfile = null } = {}) {
+  const targetKind = targetProfile
+    ? (TARGET_PROFILES[targetProfile]?.kind || detectTargetKind(srcText, fileName))
+    : detectTargetKind(srcText, fileName);
+  const resolvedProfile = targetProfile || (targetKind === 'gpu' ? 'gpu-cuda-sm' : 'cpu-x86-avx2');
+  const parsed = targetKind === 'gpu'
+    ? parseCudaPreCompile(srcText, fileName)
+    : parsePreCompile(srcText, fileName);
+
   return {
     schemaVersion: IR_SCHEMA_VERSION,
-    targetProfile,
-    hardware: TARGET_PROFILES[targetProfile] || TARGET_PROFILES['cpu-x86-avx2'],
+    targetKind,
+    targetProfile: resolvedProfile,
+    hardware: TARGET_PROFILES[resolvedProfile] || TARGET_PROFILES['cpu-x86-avx2'],
     sourceFile: fileName,
     sourceCode: String(srcText || '').replace(/\r\n/g, '\n'),
     functions: parsed.functions,
@@ -27,8 +38,9 @@ export function analyzePre(srcText, { fileName = 'kernels.cpp', targetProfile = 
 
 export function analyzePost(srcText, {
   fileName = 'kernels.cpp',
-  targetProfile = 'cpu-x86-avx2',
+  targetProfile = null,
   profiles = { precise: [], fast: ['/fp:fast'] },
+  cudaArch = 'sm_86',
   workDir = null
 } = {}) {
   const pre = analyzePre(srcText, { fileName, targetProfile });
@@ -36,10 +48,27 @@ export function analyzePost(srcText, {
   const cleanup = !workDir;
   fs.mkdirSync(dir, { recursive: true });
 
-  const tempSrc = path.join(dir, path.basename(fileName));
+  const defaultBase = pre.targetKind === 'gpu' ? 'kernels.cu' : 'kernels.cpp';
+  const tempSrc = path.join(dir, path.basename(fileName || defaultBase));
   fs.writeFileSync(tempSrc, pre.sourceCode, 'utf8');
 
   try {
+    if (pre.targetKind === 'gpu') {
+      const build = compileWithCuda(tempSrc, dir, cudaArch);
+      const loops = pre.loops.map(kernel => ({
+        ...kernel,
+        postCompile: {
+          [cudaArch]: matchCudaKernelPost(kernel, build)
+        }
+      }));
+      return {
+        ...pre,
+        compiledAt: new Date().toISOString(),
+        profiles: [cudaArch],
+        loops
+      };
+    }
+
     const builds = {};
     for (const [pName, flags] of Object.entries(profiles)) {
       builds[pName] = compileWithMsvc(tempSrc, dir, pName, flags);

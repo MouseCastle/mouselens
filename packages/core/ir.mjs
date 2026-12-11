@@ -1,10 +1,10 @@
 /**
- * mouselens · Hardware-Execution IR v0.2
- * Pure mechanical schema (CPU SIMD & GPU SIMT/Warp target-agnostic).
+ * mouselens · Hardware-Execution IR v0.3
+ * Pure mechanical schema (CPU SIMD & GPU SIMT/Warp target-agnostic + deterministic bottleneck metrics).
  * Zero subjective "expected lanes" or prose fields.
  */
 
-export const IR_SCHEMA_VERSION = '0.2';
+export const IR_SCHEMA_VERSION = '0.3';
 
 export function hashSource(str) {
   const s = String(str || '').replace(/\r\n/g, '\n').trim();
@@ -17,7 +17,7 @@ export function hashSource(str) {
 }
 
 /**
- * Hardware profile constants (CPU today, GPU/accelerator ready).
+ * Hardware profile constants (CPU SIMD & CUDA GPU SM).
  */
 export const TARGET_PROFILES = {
   'cpu-x86-avx2': {
@@ -45,6 +45,15 @@ export const TARGET_PROFILES = {
     bankCount: 32         // Shared memory banks
   }
 };
+
+export function isCudaFile(fileName = '') {
+  return /\.(?:cu|cuh)$/i.test(String(fileName || ''));
+}
+
+export function detectTargetKind(srcText = '', fileName = '') {
+  if (isCudaFile(fileName) || /\b__global__\b/.test(String(srcText || ''))) return 'gpu';
+  return 'cpu';
+}
 
 export function computeMemUtil(strideElems, elemBytes, memGranuleBytes = 64) {
   const s = Math.max(1, Number(strideElems) || 1);

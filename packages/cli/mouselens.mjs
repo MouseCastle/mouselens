@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * mouselens CLI · `analyze` & `serve` (Standalone Local Web Inspector)
+ * mouselens CLI · `analyze` & `serve` (Standalone Local Web Inspector for C/C++ & CUDA)
  *
  * Usage:
- *   node packages/cli/mouselens.mjs analyze <file.cpp> [--json]
- *   node packages/cli/mouselens.mjs serve <file.cpp> [--port 4173]
+ *   node packages/cli/mouselens.mjs analyze <file.cpp|file.cu> [--json]
+ *   node packages/cli/mouselens.mjs serve <file.cpp|file.cu> [--port 4173]
  */
 import fs from 'node:fs';
 import http from 'node:http';
@@ -18,6 +18,7 @@ const VIZ_JS_PATH = path.resolve(__dirname, '../viz/micro-scope.js');
 export function buildStandaloneHtml(initialIr) {
   const vizJs = fs.readFileSync(VIZ_JS_PATH, 'utf8').replace(/<\/script/gi, '<\\/script');
   const safeJson = obj => JSON.stringify(obj).replace(/</g, '\\u003c');
+  const isGpu = initialIr.targetKind === 'gpu';
 
   return `<!DOCTYPE html>
 <html lang="en" data-theme="light">
@@ -58,10 +59,10 @@ export function buildStandaloneHtml(initialIr) {
   .btn.cta { background: var(--blue); border-color: var(--blue); color: #fff; }
   .btn.cta.dirty { background: var(--orange); border-color: var(--orange); }
 
-  .shell { max-width: 880px; margin: 18px auto 48px; background: var(--code-bg); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+  .shell { max-width: 920px; margin: 18px auto 48px; background: var(--code-bg); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
   .tab { display: flex; justify-content: space-between; align-items: center; padding: 8px 14px; background: var(--soft); border-bottom: 1px solid var(--hair); font: 700 11.5px/1 var(--font-mono); color: var(--sub); }
   .status.ok { color: var(--teal); } .status.err { color: var(--orange); }
-  .body { display: grid; grid-template-columns: 1fr 270px; min-height: 480px; }
+  .body { display: grid; grid-template-columns: 1fr 290px; min-height: 480px; }
   @media (max-width: 820px) { .body { grid-template-columns: 1fr; } }
   textarea#codeEd {
     width: 100%; min-height: 540px; border: none; outline: none; resize: vertical;
@@ -84,7 +85,7 @@ export function buildStandaloneHtml(initialIr) {
   .li-expr { color: var(--sub); font-weight: 500; font-size: 10.2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
   .ml-tip {
-    position: fixed; z-index: 100; width: 392px; background: var(--panel); border: 1px solid var(--border);
+    position: fixed; z-index: 100; width: 416px; background: var(--panel); border: 1px solid var(--border);
     border-radius: 10px; box-shadow: var(--shadow); overflow: hidden;
     opacity: 0; pointer-events: none; transition: opacity 0.1s ease;
   }
@@ -94,9 +95,11 @@ export function buildStandaloneHtml(initialIr) {
   .tip-facts { display: flex; flex-wrap: wrap; gap: 4px; padding: 5px 10px; border-bottom: 1px solid var(--hair); font: 600 10px/1.2 var(--font-mono); color: var(--sub); }
   .fc { padding: 1px 5px; border-radius: 3px; background: var(--soft); }
   .fc.stale { background: var(--orange-fill); color: var(--orange); }
+  .fc.bn-ok { background: var(--teal-fill); color: var(--teal); }
+  .fc.bn-warn { background: var(--orange-fill); color: var(--orange); }
   .tip-cwrap { padding: 8px 10px 6px; }
-  canvas#tipCanvas { width: 372px; height: 118px; display: block; }
-  .tip-asm { display: none; border-top: 1px solid var(--hair); background: var(--code-bg); padding: 6px 10px; margin: 0; max-height: 130px; overflow: auto; font: 10.2px/1.4 var(--font-mono); }
+  canvas#tipCanvas { width: 396px; height: 164px; display: block; }
+  .tip-asm { display: none; border-top: 1px solid var(--hair); background: var(--code-bg); padding: 6px 10px; margin: 0; max-height: 140px; overflow: auto; font: 10.2px/1.4 var(--font-mono); }
   .tip-asm.open { display: block; }
   .tbtn { appearance: none; border: 1px solid var(--border); background: var(--panel); color: var(--sub); font: 700 10px/1 var(--font-mono); padding: 3px 6px; border-radius: 4px; cursor: pointer; }
   .tbtn.cta { background: var(--orange); border-color: var(--orange); color: #fff; }
@@ -105,18 +108,18 @@ export function buildStandaloneHtml(initialIr) {
 </head>
 <body>
 <header class="topbar">
-  <div><span class="brand">mouselens</span><span class="hint">edit → live PRE · Ctrl+Enter → real MSVC POST</span></div>
+  <div><span class="brand">mouselens</span><span class="hint">edit → live PRE · Ctrl+Enter → real ${isGpu ? 'CUDA nvcc' : 'MSVC'} POST</span></div>
   <div class="controls">
-    <div class="seg">
+    ${isGpu ? '<span class="pill ok">nvcc sm_86</span>' : `<div class="seg">
       <button type="button" class="seg-btn active" data-profile="precise">/fp:precise</button>
       <button type="button" class="seg-btn" data-profile="fast">/fp:fast</button>
-    </div>
+    </div>`}
     <button type="button" class="btn cta" id="compileBtn">⚡ Compile</button>
     <button type="button" class="btn" id="themeBtn">Light</button>
   </div>
 </header>
 <main class="shell">
-  <div class="tab"><span>${initialIr.sourceFile}</span><span class="status ok" id="statusEl">MSVC synced</span></div>
+  <div class="tab"><span>${initialIr.sourceFile}</span><span class="status ok" id="statusEl">${isGpu ? 'CUDA nvcc synced' : 'MSVC synced'}</span></div>
   <div class="body">
     <textarea id="codeEd" spellcheck="false"></textarea>
     <aside class="loop-list" id="loopList"></aside>
@@ -127,12 +130,12 @@ export function buildStandaloneHtml(initialIr) {
     <span id="tipTitle"></span>
     <div style="display:flex;gap:4px;">
       <button type="button" class="tbtn cta" id="tipCompile" style="display:none;">⚡ Compile</button>
-      <button type="button" class="tbtn" id="tipAsmBtn">ASM</button>
+      <button type="button" class="tbtn" id="tipAsmBtn">${isGpu ? 'PTX' : 'ASM'}</button>
       <button type="button" class="tbtn" id="tipPinBtn">Pin</button>
     </div>
   </div>
   <div class="tip-facts" id="tipFacts"></div>
-  <div class="tip-cwrap"><canvas id="tipCanvas" width="372" height="118"></canvas></div>
+  <div class="tip-cwrap"><canvas id="tipCanvas" width="396" height="164"></canvas></div>
   <pre class="tip-asm" id="tipAsm"></pre>
 </div>
 <script>${vizJs}</script>
@@ -140,7 +143,7 @@ export function buildStandaloneHtml(initialIr) {
 (() => {
   let compiledIr = ${safeJson(initialIr)};
   let livePre = null;
-  let profile = 'precise';
+  let profile = compiledIr.profiles && compiledIr.profiles[0] ? compiledIr.profiles[0] : 'precise';
   let activeId = null;
   let pinned = false;
   let showAsm = false;
@@ -162,13 +165,23 @@ export function buildStandaloneHtml(initialIr) {
 
   codeEd.value = compiledIr.sourceCode;
   const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const isBadBn = p => p && p !== 'mem-bw' && p !== 'compute';
 
   function getLoopState(id) {
     const compiled = compiledIr.loops.find(l => l.id === id);
     const live = livePre ? livePre.loops.find(l => l.id === id) : compiled;
     if (!live && !compiled) return null;
+    const loop = live || compiled;
     const dirty = Boolean(livePre && (!compiled || live.loopHash !== compiled.loopHash || live.sourceHash !== compiled.sourceHash));
-    return { id, loop: live || compiled, pre: (live || compiled).preCompile, post: compiled ? compiled.postCompile[profile] : null, dirty };
+    const postKey = compiled && compiled.postCompile[profile] ? profile : (compiled ? Object.keys(compiled.postCompile)[0] : null);
+    return {
+      id,
+      targetKind: loop.targetKind || compiledIr.targetKind || 'cpu',
+      loop,
+      pre: loop.preCompile,
+      post: (compiled && postKey) ? compiled.postCompile[postKey] : null,
+      dirty
+    };
   }
 
   function renderList() {
@@ -179,8 +192,14 @@ export function buildStandaloneHtml(initialIr) {
       if (st.dirty) anyDirty = true;
       let pCls = 'pre', pTxt = 'PRE · ' + st.pre.shape + ' · s' + st.pre.strideElems;
       if (!st.dirty && st.post) {
-        pCls = st.post.lanes >= 8 ? (st.post.guardBranches > 0 ? 'guard' : 'ok') : 'warn';
-        pTxt = st.post.lanes + '× · ' + st.post.stepBytes + 'B' + (st.pre.dims === 2 ? ' · 2D' : '');
+        const bn = st.post.bottleneck ? st.post.bottleneck.primary : '';
+        if (st.targetKind === 'gpu') {
+          pCls = isBadBn(bn) ? 'warn' : 'ok';
+          pTxt = st.post.activeLanes + '/32w · [' + bn + ']';
+        } else {
+          pCls = isBadBn(bn) || st.post.lanes < 8 ? 'warn' : (st.post.guardBranches > 0 ? 'guard' : 'ok');
+          pTxt = st.post.lanes + '× · [' + (bn || st.post.vecCode) + ']';
+        }
       }
       return '<div class="loop-item' + (st.dirty ? ' dirty' : '') + (activeId === l.id ? ' hot' : '') + '" data-id="' + esc(l.id) + '">' +
         '<div class="li-top"><span>' + esc(l.fnName) + ' :L' + l.source.innerLoopLine + '</span><span class="pill ' + pCls + '">' + esc(pTxt) + '</span></div>' +
@@ -210,13 +229,20 @@ export function buildStandaloneHtml(initialIr) {
       tipAsm.classList.remove('open');
       tipFacts.innerHTML = '<span class="fc">PRE:' + esc(st.pre.shape) + ' s' + st.pre.strideElems + '</span><span class="fc stale">POST: stale — compile</span>';
     } else {
-      tipTitle.textContent = st.post.lanes + '× (' + st.post.regBits + 'b) · ' + st.post.vecCode + (st.post.vecReason ? ':' + st.post.vecReason : '');
+      const bn = st.post.bottleneck || { primary: 'mem-bw', arithIntensity: 0 };
+      const bnCls = isBadBn(bn.primary) ? 'bn-warn' : 'bn-ok';
       tipCompile.style.display = 'none';
       tipAsmBtn.style.display = 'inline-block';
-      tipFacts.innerHTML = '<span class="fc">PRE:' + esc(st.pre.shape) + ' s' + st.pre.strideElems + '</span><span class="fc">POST:' + st.post.stepBytes + 'B unroll×' + st.post.unroll + '</span>';
+      if (st.targetKind === 'gpu') {
+        tipTitle.textContent = st.post.activeLanes + '/32w · ' + st.post.registers + ' regs · occ ' + st.post.occupancyPct + '%';
+        tipFacts.innerHTML = '<span class="fc ' + bnCls + '">[' + esc(bn.primary) + ']</span><span class="fc">AI ' + bn.arithIntensity + '</span><span class="fc">smem ' + st.post.smemBytes + 'B</span>';
+      } else {
+        tipTitle.textContent = st.post.lanes + '× (' + st.post.regBits + 'b) · ' + st.post.vecCode + (st.post.vecReason ? ':' + st.post.vecReason : '');
+        tipFacts.innerHTML = '<span class="fc ' + bnCls + '">[' + esc(bn.primary) + ']</span><span class="fc">AI ' + bn.arithIntensity + '</span><span class="fc">POST:' + st.post.stepBytes + 'B u×' + st.post.unroll + '</span>';
+      }
       tipAsmBtn.classList.toggle('on', showAsm);
       tipAsm.classList.toggle('open', showAsm);
-      if (showAsm) tipAsm.textContent = [...st.post.hotLoopAsm, ...st.post.epilogueAsm].join('\\n');
+      if (showAsm) tipAsm.textContent = [...(st.post.hotLoopAsm || st.post.ptxAsm || []), ...(st.post.epilogueAsm || [])].join('\\n');
     }
   }
 
@@ -225,8 +251,8 @@ export function buildStandaloneHtml(initialIr) {
     syncTip();
     mlTip.classList.add('open');
     const r = anchor.getBoundingClientRect();
-    mlTip.style.left = Math.max(12, r.left - 404) + 'px';
-    mlTip.style.top = Math.min(window.innerHeight - 190, Math.max(54, r.top)) + 'px';
+    mlTip.style.left = Math.max(12, r.left - 428) + 'px';
+    mlTip.style.top = Math.min(window.innerHeight - 250, Math.max(54, r.top)) + 'px';
     if (!rafId) { lastTs = 0; lastDraw = 0; rafId = requestAnimationFrame(loop); }
   }
   function closeTip() {
@@ -267,7 +293,7 @@ export function buildStandaloneHtml(initialIr) {
 
   async function doCompile() {
     statusEl.className = 'status';
-    statusEl.textContent = 'Compiling with MSVC...';
+    statusEl.textContent = 'Compiling...';
     const res = await fetch('/api/compile', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: codeEd.value }) });
     const data = await res.json();
     if (!res.ok) { statusEl.className = 'status err'; statusEl.textContent = data.error; return; }
@@ -357,7 +383,7 @@ export function startServer(filePath, port = 4173) {
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   const [cmd, fileArg, ...rest] = process.argv.slice(2);
   if (!cmd || !fileArg) {
-    console.error('Usage: mouselens <analyze|serve> <file.cpp> [--json] [--port 4173]');
+    console.error('Usage: mouselens <analyze|serve> <file.cpp|file.cu> [--json] [--port 4173]');
     process.exit(1);
   }
   const absFile = path.resolve(fileArg);
@@ -366,12 +392,18 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     const ir = analyzePost(src, { fileName: path.basename(absFile) });
     if (rest.includes('--json')) {
       console.log(JSON.stringify(ir, null, 2));
+    } else if (ir.targetKind === 'gpu') {
+      const prof = ir.profiles[0] || 'sm_86';
+      for (const l of ir.loops) {
+        const g = l.postCompile[prof];
+        console.log(`${l.id.padEnd(28)} GPU(${prof}) | warp=${g.activeLanes}/32 sector=${Math.round(g.sectorUtil * 100)}% bank=${g.bankConflictWay}w regs=${g.registers} smem=${g.smemBytes}B occ=${g.occupancyPct}% AI=${g.bottleneck.arithIntensity} -> [${g.bottleneck.primary}]`);
+      }
     } else {
       for (const l of ir.loops) {
         const pre = l.preCompile;
         const p = l.postCompile.precise;
         const f = l.postCompile.fast;
-        console.log(`${l.id.padEnd(28)} PRE(${pre.shape}${pre.dims === 2 ? '/2D-' + pre.layoutOrder : ''} s${pre.strideElems} ${pre.restrict ? 'restrict' : 'alias'}) | POST.precise(${p.vecCode}${p.vecReason ? ':' + p.vecReason : ''} ${p.lanes}x ${p.stepBytes}B guard=${p.guardBranches}) | POST.fast(${f.vecCode} ${f.lanes}x)`);
+        console.log(`${l.id.padEnd(28)} PRE(${pre.shape}/${pre.layoutOrder} s${pre.strideElems}) | precise(${p.vecCode}${p.vecReason ? ':' + p.vecReason : ''} ${p.lanes}x AI=${p.bottleneck.arithIntensity} -> [${p.bottleneck.primary}]) | fast(${f.vecCode} ${f.lanes}x -> [${f.bottleneck.primary}])`);
       }
     }
   } else if (cmd === 'serve') {

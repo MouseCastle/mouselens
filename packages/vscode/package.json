@@ -1,8 +1,8 @@
 {
   "name": "mouselens-vscode",
   "displayName": "mouselens",
-  "description": "Code-to-hardware visual execution inspector: mechanical PRE (AST) vs POST (ASM) hover SVG & live micro-scope.",
-  "version": "0.1.0",
+  "description": "Code-to-hardware visual execution inspector: mechanical PRE (AST) vs POST (MSVC AVX2 / CUDA nvcc) hover SVG & 3-axis baseline micro-scope.",
+  "version": "0.2.0",
   "publisher": "mousecastle",
   "engines": {
     "vscode": "^1.85.0"
@@ -13,18 +13,19 @@
   ],
   "activationEvents": [
     "onLanguage:c",
-    "onLanguage:cpp"
+    "onLanguage:cpp",
+    "onLanguage:cuda-cpp"
   ],
   "main": "./src/extension.js",
   "contributes": {
     "commands": [
       {
         "command": "mouselens.compileCurrent",
-        "title": "mouselens: Compile Current C/C++ File"
+        "title": "mouselens: Compile Current C/C++/CUDA File"
       },
       {
         "command": "mouselens.toggleProfile",
-        "title": "mouselens: Toggle Compiler Profile (/fp:precise <-> /fp:fast)"
+        "title": "mouselens: Toggle CPU Compiler Profile (/fp:precise <-> /fp:fast)"
       }
     ],
     "viewsContainers": {

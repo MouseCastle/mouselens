@@ -1,14 +1,15 @@
 /**
- * mouselens · Mechanical Pre-Compile C/C++ Loop Parser (Zero Compiler Invoked)
- * Extracts literal syntax facts for EVERY loop inside every function:
+ * mouselens · Mechanical Pre-Compile C/C++ & CUDA Parser (Zero Compiler Invoked)
+ * Extracts literal syntax facts for EVERY loop (C/C++) or `__global__` kernel (CUDA):
  *   - Multi-loop functions (1 function -> N independent loop entries)
- *   - 2D nested loops (row-major vs col-major indexing)
+ *   - 2D/3D nested loops (drills down to deepest innermost loop; row-major vs col-major indexing)
+ *   - AoS struct member access (`struct Particle { ... }; p[i].x`) -> literal struct stride
  *   - Compound expressions (FMA `*` + `+`, conditional branches `if`/`?:`)
- *   - Literal stride, element size, loop-carried dependency, and `__restrict` presence
+ *   - CUDA `__global__` kernels: global stride, warp branch divergence, `__shared__` bank conflict geometry
  *
  * Strictly mechanical: NEVER speculates about compiler SIMD width.
  */
-import { hashSource } from './ir.mjs';
+import { hashSource, detectTargetKind } from './ir.mjs';
 
 function stripCommentsPreserveLines(src) {
   let out = '';
@@ -76,6 +77,31 @@ function lineAt(text, pos) {
   return line;
 }
 
+function gcd(a, b) {
+  return b === 0 ? a : gcd(b, a % b);
+}
+
+function extractStructSizes(cleanSrc) {
+  const sizes = new Map();
+  const re = /\bstruct\s+([A-Za-z_]\w*)\s*\{([^}]+)\}/g;
+  let m;
+  while ((m = re.exec(cleanSrc)) !== null) {
+    const body = m[2];
+    let bytes = 0;
+    for (const stmt of body.split(';')) {
+      const t = stmt.trim();
+      if (!t) continue;
+      const typeM = t.match(/^(?:const\s+)?(double|float|int64_t|uint64_t|int32_t|uint32_t|int|unsigned)\s+(.+)$/);
+      if (!typeM) continue;
+      const elemBytes = /^(?:double|int64_t|uint64_t)$/.test(typeM[1]) ? 8 : 4;
+      const declCount = typeM[2].split(',').filter(x => x.trim()).length;
+      bytes += elemBytes * declCount;
+    }
+    if (bytes > 0) sizes.set(m[1], bytes);
+  }
+  return sizes;
+}
+
 function extractFunctions(cleanSrc, rawSrc) {
   const fns = [];
   const fnRe = /(?:^|\n)\s*(?:static\s+|inline\s+)?(?:void|float|double|int|unsigned|size_t|int32_t|int64_t)\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*\{/g;
@@ -109,7 +135,7 @@ function extractFunctions(cleanSrc, rawSrc) {
   return fns;
 }
 
-function extractLoopsInRange(cleanSrc, rawSrc, rangeStart, rangeEnd, fnMeta) {
+function extractLoopsInRange(cleanSrc, rawSrc, rangeStart, rangeEnd, fnMeta, structSizes) {
   const loops = [];
   const forRe = /\bfor\s*\(/g;
   forRe.lastIndex = rangeStart;
@@ -137,26 +163,29 @@ function extractLoopsInRange(cleanSrc, rawSrc, rangeStart, rangeEnd, fnMeta) {
     const loopClean = cleanSrc.slice(m.index, bodyEnd + 1);
     const loopRaw = rawSrc.slice(m.index, bodyEnd + 1);
 
-    // Check for nested inner `for` loop (2D access pattern)
-    const innerFor = /\bfor\s*\(([^)]+)\)/.exec(cleanSrc.slice(parenClose + 1, bodyEnd));
+    // Drill down through nested `for` loops (2D & 3D nests like matmul i->j->k / i->k->j)
     let outerVar = null;
-    let innerVar = null;
     const hv = header.match(/(?:int|size_t|unsigned)?\s*([A-Za-z_]\w*)\s*=/);
     if (hv) outerVar = hv[1];
 
-    let dims = 1;
+    let nestDepth = 1;
     let activeVar = outerVar || 'i';
     let innerStartLine = startLine;
     let activeBody = loopClean;
-    if (innerFor) {
-      dims = 2;
-      const iv = innerFor[1].match(/(?:int|size_t|unsigned)?\s*([A-Za-z_]\w*)\s*=/);
-      if (iv) { innerVar = iv[1]; activeVar = innerVar; }
-      innerStartLine = lineAt(cleanSrc, parenClose + 1 + innerFor.index);
-      activeBody = cleanSrc.slice(parenClose + 1 + innerFor.index, bodyEnd + 1);
+    const nestedForRe = /\bfor\s*\(([^)]+)\)/g;
+    let nf;
+    const innerSegment = cleanSrc.slice(parenClose + 1, bodyEnd);
+    while ((nf = nestedForRe.exec(innerSegment)) !== null) {
+      nestDepth++;
+      const iv = nf[1].match(/(?:int|size_t|unsigned)?\s*([A-Za-z_]\w*)\s*=/);
+      if (iv) activeVar = iv[1];
+      const absInnerPos = parenClose + 1 + nf.index;
+      innerStartLine = lineAt(cleanSrc, absInnerPos);
+      activeBody = cleanSrc.slice(absInnerPos, bodyEnd + 1);
     }
+    const dims = nestDepth >= 2 ? 2 : 1;
 
-    // Parse literal stride on the innermost induction variable `v`
+    // Parse literal stride on the innermost induction variable `activeVar`
     let strideElems = 1;
     let layoutOrder = dims === 2 ? 'row' : 'linear';
     const stepRe = new RegExp(`\\b${activeVar}\\s*\\+=\\s*(\\d+)`);
@@ -171,7 +200,7 @@ function extractLoopsInRange(cleanSrc, rawSrc, rangeStart, rangeEnd, fnMeta) {
     } else if (stepM) {
       strideElems = Math.max(1, parseInt(stepM[1], 10));
     } else if (dims === 2 && mulVarM) {
-      // e.g. a[j * cols + i] where inner var `j` multiplies row stride `cols` -> col-major!
+      // e.g. a[j * cols + i] or b[k * n + j] where inner var multiplies row stride -> col-major jump!
       layoutOrder = 'col';
       strideElems = 8; // Symbolic non-unit stride marker (row-width jump)
     }
@@ -199,7 +228,7 @@ function extractLoopsInRange(cleanSrc, rawSrc, rangeStart, rangeEnd, fnMeta) {
 
     for (const stmt of stmtLines) {
       const redM = stmt.match(/^([A-Za-z_]\w*)\s*([+\-*])=\s*(.+)$/);
-      const arrAssignM = stmt.match(/^([A-Za-z_]\w*)\s*\[[^\]]+\]\s*=\s*(.+)$/);
+      const arrUpdateM = stmt.match(/^([A-Za-z_]\w*)\s*\[[^\]]+\](?:\.[A-Za-z_]\w*)?\s*([+\-*]?)=\s*(.+)$/);
       if (redM) {
         shape = 'reduce';
         output = redM[1];
@@ -207,17 +236,42 @@ function extractLoopsInRange(cleanSrc, rawSrc, rangeStart, rangeEnd, fnMeta) {
         for (const am of redM[3].matchAll(/\b([A-Za-z_]\w*)\s*\[/g)) {
           if (!seenIn.has(am[1])) { seenIn.add(am[1]); inputs.push(am[1]); }
         }
-      } else if (arrAssignM) {
+      } else if (arrUpdateM) {
         shape = 'map';
-        output = arrAssignM[1];
-        for (const am of arrAssignM[2].matchAll(/\b([A-Za-z_]\w*)\s*\[/g)) {
+        output = arrUpdateM[1];
+        for (const am of arrUpdateM[3].matchAll(/\b([A-Za-z_]\w*)\s*\[/g)) {
           if (!seenIn.has(am[1])) { seenIn.add(am[1]); inputs.push(am[1]); }
         }
       } else {
-        // Intermediate local assignment (`float t = a[i] * w[i] + b[i]`)
         for (const am of stmt.matchAll(/\b([A-Za-z_]\w*)\s*\[/g)) {
           if (!seenIn.has(am[1])) { seenIn.add(am[1]); inputs.push(am[1]); }
         }
+      }
+    }
+
+    // Detect AoS struct member access (`p[i].x`) -> struct stride from struct definition
+    let strideBytes = strideElems * fnMeta.elemBytes;
+    const memberAccessRe = new RegExp(`\\b([A-Za-z_]\\w*)\\s*\\[\\s*${activeVar}\\s*\\]\\.([A-Za-z_]\\w*)`, 'g');
+    for (const [sName, sBytes] of structSizes.entries()) {
+      const hasStructParam = new RegExp(`\\b${sName}\\s*\\*`).test(fnMeta.params);
+      if (hasStructParam && memberAccessRe.test(activeBody)) {
+        memberAccessRe.lastIndex = 0;
+        const fields = [];
+        let mm;
+        while ((mm = memberAccessRe.exec(activeBody)) !== null) {
+          const ref = `${mm[1]}.${mm[2]}`;
+          if (!fields.includes(ref)) fields.push(ref);
+        }
+        strideElems = Math.max(1, Math.round(sBytes / fnMeta.elemBytes));
+        strideBytes = sBytes;
+        layoutOrder = 'aos';
+        shape = 'map';
+        if (fields.length) {
+          inputs.length = 0;
+          inputs.push(...fields);
+          output = fields[0];
+        }
+        break;
       }
     }
 
@@ -228,6 +282,7 @@ function extractLoopsInRange(cleanSrc, rawSrc, rangeStart, rangeEnd, fnMeta) {
     loops.push({
       id,
       fnName: fnMeta.name,
+      targetKind: 'cpu',
       loopIndex,
       sourceHash: hashSource(fnMeta.snippet),
       loopHash: hashSource(loopRaw),
@@ -240,6 +295,7 @@ function extractLoopsInRange(cleanSrc, rawSrc, rangeStart, rangeEnd, fnMeta) {
       preCompile: {
         shape,
         dims,
+        nestDepth,
         layoutOrder,
         expr: exprPreview,
         inputs,
@@ -248,33 +304,131 @@ function extractLoopsInRange(cleanSrc, rawSrc, rangeStart, rangeEnd, fnMeta) {
         hasBranch,
         elemBytes: fnMeta.elemBytes,
         strideElems,
-        strideBytes: strideElems * fnMeta.elemBytes,
+        strideBytes,
         symbolicStride: dims === 2 && layoutOrder === 'col',
         dependency,
         restrict: fnMeta.restrict
       }
     });
 
-    // Advance past outer loop so nested inner loops belong to this 2D entry instead of duplicating
+    // Advance past outer loop so nested inner loops belong to this entry instead of duplicating
     forRe.lastIndex = bodyEnd + 1;
   }
 
   return loops;
 }
 
-export function parsePreCompile(srcText, fileName = 'kernels.cpp') {
+export function parseCudaPreCompile(srcText, fileName = 'kernels.cu') {
   const raw = String(srcText || '').replace(/\r\n/g, '\n');
   const clean = stripCommentsPreserveLines(raw);
+  const functions = [];
+  const loops = [];
+
+  const kRe = /(?:^|\n)\s*(?:extern\s+"C"\s+)?__global__\s+void\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*\{/g;
+  let km;
+  while ((km = kRe.exec(clean)) !== null) {
+    const name = km[1];
+    const params = km[2];
+    const openBrace = kRe.lastIndex - 1;
+    const closeBrace = findMatchingBrace(clean, openBrace);
+    const startOffset = km.index + (km[0].startsWith('\n') ? 1 : 0);
+    const startLine = lineAt(clean, startOffset);
+    const endLine = lineAt(clean, closeBrace);
+    const snippetRaw = raw.slice(startOffset, closeBrace + 1);
+    const snippetClean = clean.slice(startOffset, closeBrace + 1);
+    const elemBytes = /\bdouble\s*\*/.test(params) ? 8 : 4;
+
+    // Mechanical CUDA PRE facts
+    const mulM = snippetClean.match(/\[\s*[A-Za-z_]\w*\s*\*\s*(\d+)\s*\]/);
+    const strideElems = mulM ? Math.max(1, parseInt(mulM[1], 10)) : 1;
+    const hasWarpDivergence = /\bif\s*\([^)]*threadIdx\.[xyz]\s*(?:&\s*1|%\s*2)/.test(snippetClean);
+    const shDecl = snippetClean.match(/__shared__\s+(?:float|double|int)\s+([A-Za-z_]\w*)\s*\[\s*(\d+)\s*\]\s*\[\s*(\d+)\s*\]/);
+    const sharedCols = shDecl ? parseInt(shDecl[3], 10) : 0;
+    const hasColRead = shDecl
+      ? new RegExp(`\\b${shDecl[1]}\\s*\\[\\s*t?x\\s*\\]\\s*\\[\\s*t?y\\s*\\]`).test(snippetClean)
+      : false;
+    const bankConflictWay = (shDecl && hasColRead) ? gcd(sharedCols, 32) : 1;
+    const loopCountM = snippetClean.match(/\bfor\s*\([^;]*;\s*\w+\s*<\s*(\d+)/);
+    const loopIters = loopCountM ? Math.max(1, parseInt(loopCountM[1], 10)) : 1;
+
+    const ops = [];
+    if (/\*/.test(snippetClean.replace(/\[[^\]]*\]/g, ''))) ops.push('mul');
+    if (/\+[^+=]|\+=/.test(snippetClean.replace(/\+\+/g, ''))) ops.push('add');
+    if (hasWarpDivergence) ops.push('branch');
+
+    const effectiveStride = shDecl ? 1 : strideElems;
+    const sourceHash = hashSource(snippetRaw);
+
+    functions.push({
+      name,
+      fnLines: [startLine, endLine],
+      sourceHash,
+      restrict: true,
+      elemBytes,
+      snippet: snippetRaw
+    });
+
+    loops.push({
+      id: `${name}#L${startLine}`,
+      fnName: name,
+      targetKind: 'gpu',
+      loopIndex: 0,
+      sourceHash,
+      loopHash: sourceHash,
+      source: {
+        fnLines: [startLine, endLine],
+        loopLines: [startLine, endLine],
+        innerLoopLine: startLine,
+        snippet: snippetRaw.trim()
+      },
+      preCompile: {
+        shape: shDecl ? 'shared-tile' : 'gpu-map',
+        dims: shDecl ? 2 : 1,
+        nestDepth: 1,
+        layoutOrder: shDecl
+          ? (bankConflictWay > 1 ? `bank-${bankConflictWay}` : 'bank-padded')
+          : (effectiveStride > 1 ? 'strided' : 'coalesced'),
+        expr: `${name}<<<grid, block>>>`,
+        inputs: [shDecl ? 'shared' : 'global'],
+        output: 'out',
+        ops,
+        hasBranch: hasWarpDivergence,
+        elemBytes,
+        strideElems: effectiveStride,
+        strideBytes: effectiveStride * elemBytes,
+        symbolicStride: false,
+        dependency: 'none',
+        restrict: true,
+        sharedCols,
+        bankConflictWay,
+        loopIters
+      }
+    });
+
+    kRe.lastIndex = closeBrace + 1;
+  }
+
+  return { fileName, targetKind: 'gpu', functions, loops };
+}
+
+export function parsePreCompile(srcText, fileName = 'kernels.cpp') {
+  if (detectTargetKind(srcText, fileName) === 'gpu') {
+    return parseCudaPreCompile(srcText, fileName);
+  }
+  const raw = String(srcText || '').replace(/\r\n/g, '\n');
+  const clean = stripCommentsPreserveLines(raw);
+  const structSizes = extractStructSizes(clean);
   const fns = extractFunctions(clean, raw);
   const loops = [];
 
   for (const fn of fns) {
-    const fnLoops = extractLoopsInRange(clean, raw, fn.openBrace + 1, fn.closeBrace, fn);
+    const fnLoops = extractLoopsInRange(clean, raw, fn.openBrace + 1, fn.closeBrace, fn, structSizes);
     loops.push(...fnLoops);
   }
 
   return {
     fileName,
+    targetKind: 'cpu',
     functions: fns.map(f => ({
       name: f.name,
       fnLines: f.fnLines,
