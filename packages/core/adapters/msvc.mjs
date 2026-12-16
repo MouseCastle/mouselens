@@ -8,6 +8,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { computeMemUtil } from '../ir.mjs';
+import { runProcessAsync } from '../proc.mjs';
+import { matchesTargetFile } from './dwarf-asm.mjs';
 
 let cachedMsvcEnv = null;
 let cachedMsvcBin = null;
@@ -172,10 +174,11 @@ function parseProcLoopsByLine(procText) {
       continue;
     }
 
-    const labelM = raw.trim().match(/^(\$LL\d+@\w+):$/);
+    const labelM = raw.trim().match(/^(\$LL\d+@[^\s:]+):$/);
     if (!labelM) continue;
 
     const label = labelM[1];
+    const escLabel = label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const loopBody = [raw.trim()];
     const srcLinesCovered = new Set();
     if (curSrcLine !== null) srcLinesCovered.add(curSrcLine);
@@ -199,7 +202,7 @@ function parseProcLoopsByLine(procText) {
       if (/^\$[A-Z]{2}\d+@/.test(t) && !t.startsWith(label)) break;
       loopBody.push(t);
       loopAsmLines.push({ srcLine: loopSrcLine, text: t });
-      if (new RegExp(`\\b(?:jl|jne|jb|jge|jg)\\b.*\\${label}\\b`).test(t)) {
+      if (new RegExp(`\\b(?:jl|jne|jb|jge|jg)\\b.*${escLabel}(?![\\w$@])`).test(t)) {
         j++;
         break;
       }
@@ -294,18 +297,7 @@ function parseProcLoopsByLine(procText) {
   return { asmLoops, totalProcGuardBranches };
 }
 
-export function compileWithMsvc(srcFile, workDir, profileName, extraFlags = [], { msvcPath = '' } = {}) {
-  const tc = resolveMsvcToolchain(msvcPath);
-  const asmPath = path.join(workDir, `out_${profileName}.asm`);
-  const objPath = path.join(workDir, `out_${profileName}.obj`);
-  const args = [
-    '/nologo', '/c', '/O2', '/arch:AVX2', '/Qvec-report:2',
-    ...extraFlags,
-    '/FAs', `/Fa${asmPath}`, `/Fo${objPath}`,
-    srcFile
-  ];
-
-  const res = spawnSync(tc.bin, args, { env: tc.env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+function finishMsvcBuild(tc, extraFlags, res, asmPath, targetFile) {
   if (res.error || res.status !== 0) {
     const detail = (res.stdout || res.stderr || res.error?.message || 'cl.exe compile failed').trim();
     throw new Error(`MSVC compile failed: ${detail.slice(0, 300)}`);
@@ -316,19 +308,30 @@ export function compileWithMsvc(srcFile, workDir, profileName, extraFlags = [], 
 
   const vecByLine = new Map();
   for (const rawLn of stdout.split(/\r?\n/)) {
-    const m = rawLn.match(/\((\d+)\)\s*:\s*info\s+(C5001|C5002)\s*:\s*(.*)$/i);
+    const m = rawLn.match(/^(.+?)\((\d+)\)\s*:\s*info\s+(C5001|C5002)\s*:\s*(.*)$/i);
     if (!m) continue;
-    const lineNo = parseInt(m[1], 10);
-    const code = m[2].toUpperCase();
-    const rm = m[3].match(/'(\d+)'/);
-    vecByLine.set(lineNo, { code, reason: rm ? rm[1] : null });
+    if (targetFile && !matchesTargetFile(m[1].trim(), targetFile)) continue;
+    const lineNo = parseInt(m[2], 10);
+    const code = m[3].toUpperCase();
+    const rm = m[4].match(/'(\d+)'/);
+    const prev = vecByLine.get(lineNo);
+    if (!prev || (prev.code !== 'C5001' && code === 'C5001')) {
+      vecByLine.set(lineNo, { code, reason: rm ? rm[1] : null });
+    }
   }
 
   const procs = new Map();
-  const procRe = /^(\?\w+@@[^\s]+)\s+PROC\b[\s\S]*?;\s*(\w+),[\s\S]*?^\1\s+ENDP\b.*$/gm;
+  const procRe = /^(\?[^\s]+)\s+PROC\b[\s\S]*?;\s*(\w+)(?:<[^>]*>)?,[\s\S]*?^\1\s+ENDP\b.*$/gm;
   let pm;
   while ((pm = procRe.exec(asmText)) !== null) {
-    procs.set(pm[2], parseProcLoopsByLine(pm[0]));
+    const procParsed = parseProcLoopsByLine(pm[0]);
+    const existing = procs.get(pm[2]);
+    if (existing) {
+      existing.asmLoops.push(...procParsed.asmLoops);
+      existing.totalProcGuardBranches += procParsed.totalProcGuardBranches;
+    } else {
+      procs.set(pm[2], procParsed);
+    }
   }
 
   return {
@@ -337,6 +340,34 @@ export function compileWithMsvc(srcFile, workDir, profileName, extraFlags = [], 
     vecByLine,
     procs
   };
+}
+
+function buildMsvcArgs(srcFile, asmPath, objPath, extraFlags = []) {
+  const hasArch = extraFlags.some(f => /^\/arch:/i.test(f));
+  return [
+    '/nologo', '/c', '/O2', ...(hasArch ? [] : ['/arch:AVX2']), '/Qvec-report:2',
+    ...extraFlags,
+    '/FAs', `/Fa${asmPath}`, `/Fo${objPath}`,
+    srcFile
+  ];
+}
+
+export function compileWithMsvc(srcFile, workDir, profileName, extraFlags = [], { msvcPath = '', targetFile = null } = {}) {
+  const tc = resolveMsvcToolchain(msvcPath);
+  const asmPath = path.join(workDir, `out_${profileName}.asm`);
+  const objPath = path.join(workDir, `out_${profileName}.obj`);
+  const args = buildMsvcArgs(srcFile, asmPath, objPath, extraFlags);
+  const res = spawnSync(tc.bin, args, { env: tc.env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  return finishMsvcBuild(tc, extraFlags, res, asmPath, targetFile);
+}
+
+export async function compileWithMsvcAsync(srcFile, workDir, profileName, extraFlags = [], { msvcPath = '', targetFile = null, signal = null } = {}) {
+  const tc = resolveMsvcToolchain(msvcPath);
+  const asmPath = path.join(workDir, `out_${profileName}.asm`);
+  const objPath = path.join(workDir, `out_${profileName}.obj`);
+  const args = buildMsvcArgs(srcFile, asmPath, objPath, extraFlags);
+  const res = await runProcessAsync(tc.bin, args, { env: tc.env, signal });
+  return finishMsvcBuild(tc, extraFlags, res, asmPath, targetFile);
 }
 
 function classifyCpuBottleneck({ loopEntry, best, cacheUtil }) {
@@ -383,9 +414,17 @@ export function matchLoopPost(loopEntry, buildResult) {
   if (!vec) vec = { code: 'NONE', reason: null };
 
   const proc = buildResult.procs.get(loopEntry.fnName);
-  const candidates = (proc?.asmLoops || []).filter(al =>
+  let candidates = (proc?.asmLoops || []).filter(al =>
     al.srcLines.some(ln => ln >= lStart && ln <= lEnd)
   );
+  // Fallback: when a header template or inlined loop lives in another TU proc, search across all procs by exact line range
+  if (candidates.length === 0) {
+    for (const p of buildResult.procs.values()) {
+      for (const al of (p.asmLoops || [])) {
+        if (al.srcLines.some(ln => ln >= lStart && ln <= lEnd)) candidates.push(al);
+      }
+    }
+  }
 
   let best = null;
   if (candidates.length > 0) {

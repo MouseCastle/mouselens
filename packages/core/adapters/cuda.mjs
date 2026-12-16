@@ -1,22 +1,26 @@
 /**
- * mouselens · CUDA Post-Compile Adapter (`nvcc -cubin -Xptxas -v` + `-ptx -lineinfo`)
- * - Auto-discovers `nvcc` via explicit `nvccPath`, PATH, `CUDA_PATH`, or standard Windows CUDA Toolkit dirs.
- * - Automatically supplies `-ccbin <msvcDir>` on Windows when `cl.exe` is resolved via `vswhere.exe`.
- * - Extracts exact ptxas resource counters, PTX ops, theoretical SM occupancy, and mechanical GPU bottlenecks.
+ * mouselens · CUDA Post-Compile Adapter (`nvcc -ptx -lineinfo` + `ptxas -v`)
+ * - Auto-discovers `nvcc` & sibling `ptxas` via explicit `nvccPath`, PATH, `CUDA_PATH`, or standard dirs.
+ * - Single-pass frontend: runs `nvcc -ptx -lineinfo` once, then `ptxas -v` on the emitted PTX
+ *   (falling back to `nvcc -cubin -Xptxas -v` only if `ptxas` cannot be located).
+ * - Resolves non-`extern "C"` C++ mangled & templated kernels via exact match -> `.loc` line overlap
+ *   (filtered by `.file` table) -> Itanium length-prefixed mangling token.
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
 import { computeMemUtil } from '../ir.mjs';
+import { runProcessSync, runProcessAsync } from '../proc.mjs';
 import { resolveMsvcToolchain } from './msvc.mjs';
+import { matchesTargetFile } from './dwarf-asm.mjs';
 
 let cachedNvccBin = null;
+let cachedPtxasBin = undefined;
 
 export function resolveNvccBin(explicitPath = '') {
   if (explicitPath && fs.existsSync(explicitPath)) return explicitPath;
   if (cachedNvccBin) return cachedNvccBin;
 
-  const direct = spawnSync('nvcc', ['--version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  const direct = runProcessSync('nvcc', ['--version']);
   if (!direct.error && direct.status === 0) {
     cachedNvccBin = 'nvcc';
     return cachedNvccBin;
@@ -48,11 +52,37 @@ export function resolveNvccBin(explicitPath = '') {
   return null;
 }
 
+export function resolvePtxasBin(nvccBin = '') {
+  const ext = process.platform === 'win32' ? '.exe' : '';
+  if (nvccBin && path.isAbsolute(nvccBin)) {
+    const sibling = path.join(path.dirname(nvccBin), `ptxas${ext}`);
+    if (fs.existsSync(sibling)) return sibling;
+  }
+  if (cachedPtxasBin !== undefined) return cachedPtxasBin;
+
+  const direct = runProcessSync('ptxas', ['--version']);
+  if (!direct.error && direct.status === 0) {
+    cachedPtxasBin = 'ptxas';
+    return cachedPtxasBin;
+  }
+
+  if (process.env.CUDA_PATH) {
+    const candidate = path.join(process.env.CUDA_PATH, 'bin', `ptxas${ext}`);
+    if (fs.existsSync(candidate)) {
+      cachedPtxasBin = candidate;
+      return cachedPtxasBin;
+    }
+  }
+
+  cachedPtxasBin = null;
+  return null;
+}
+
 export function hasNvcc(explicitPath = '') {
   return Boolean(resolveNvccBin(explicitPath));
 }
 
-function parsePtxasReport(output) {
+export function parsePtxasReport(output) {
   const map = new Map();
   let curKernel = null;
   for (const ln of String(output || '').split(/\r?\n/)) {
@@ -76,28 +106,59 @@ function parsePtxasReport(output) {
   return map;
 }
 
-function parsePtxEntries(ptxText) {
+export function parsePtxFileTable(ptxText) {
+  const table = new Map();
+  for (const raw of String(ptxText || '').split(/\r?\n/)) {
+    const m = raw.trim().match(/^\.file\s+(\d+)\s+"([^"]+)"/);
+    if (m) table.set(parseInt(m[1], 10), m[2]);
+  }
+  return table;
+}
+
+export function parsePtxEntries(ptxText, targetFile = null) {
+  const fileTable = parsePtxFileTable(ptxText);
+  let targetIds = null;
+  if (targetFile && fileTable.size > 0) {
+    const ids = new Set();
+    for (const [id, fPath] of fileTable.entries()) {
+      if (matchesTargetFile(fPath, targetFile)) ids.add(id);
+    }
+    if (ids.size > 0) targetIds = ids;
+  }
+
   const blocks = new Map();
-  const entryRe = /\.visible\s+\.entry\s+([A-Za-z_]\w*)\s*\([\s\S]*?^\}/gm;
+  const entryRe = /\.visible\s+\.entry\s+([A-Za-z_][\w$]*)\s*\([\s\S]*?^\}/gm;
   let em;
   while ((em = entryRe.exec(ptxText)) !== null) {
     const kName = em[1];
     const body = em[0];
     const ptxLines = [];
     const asmLines = [];
+    const srcLines = new Set();
     let curSrcLine = null;
+    let curBelongs = targetIds === null;
+
     for (const rawL of body.split(/\r?\n/)) {
       const l = rawL.trim();
       if (!l || l.startsWith('//')) continue;
-      const locM = l.match(/^\.loc\s+\d+\s+(\d+)\s+\d+/);
+      const locM = l.match(/^\.loc\s+(\d+)\s+(\d+)\s+\d+/);
       if (locM) {
-        curSrcLine = parseInt(locM[1], 10);
+        const fId = parseInt(locM[1], 10);
+        const ln = parseInt(locM[2], 10);
+        curBelongs = targetIds === null || targetIds.has(fId);
+        if (curBelongs) {
+          curSrcLine = ln;
+          srcLines.add(ln);
+        }
         continue;
       }
       if (l.startsWith('.loc')) continue;
       ptxLines.push(l);
-      asmLines.push({ srcLine: curSrcLine, text: l });
+      if (curBelongs) {
+        asmLines.push({ srcLine: curSrcLine, text: l });
+      }
     }
+
     const ldGlobal = (body.match(/\bld\.global\b/g) || []).length;
     const stGlobal = (body.match(/\bst\.global\b/g) || []).length;
     const ldShared = (body.match(/\bld\.shared\b/g) || []).length;
@@ -109,6 +170,8 @@ function parsePtxEntries(ptxText) {
     const ptxStrideElems = shlStrideM ? (1 << parseInt(shlStrideM[1], 10)) : 1;
 
     blocks.set(kName, {
+      mangledName: kName,
+      srcLines: [...srcLines],
       ldGlobal,
       stGlobal,
       ldShared,
@@ -118,18 +181,46 @@ function parsePtxEntries(ptxText) {
       condBranches,
       ptxStrideElems,
       ptxAsm: ptxLines.slice(0, 30),
-      asmLines: asmLines.slice(0, 48)
+      asmLines: (asmLines.length > 0 ? asmLines : ptxLines.map(text => ({ srcLine: null, text }))).slice(0, 48)
     });
   }
   return blocks;
 }
 
-export function compileWithCuda(srcFile, workDir, arch = 'sm_86', { nvccPath = '', msvcPath = '', extraFlags = [] } = {}) {
-  const nvccBin = resolveNvccBin(nvccPath);
-  if (!nvccBin) {
-    throw new Error('CUDA nvcc not found. Install CUDA Toolkit or set "mouselens.nvccPath" in VS Code settings.');
+/**
+ * Matches a CUDA kernel name to its (possibly C++-mangled) PTX / ptxas entry key.
+ * Priority: 1. Exact match -> 2. `.loc` line overlap with `[fnStart, fnEnd]` -> 3. Itanium length-prefixed mangling token.
+ */
+export function resolveKernelKey(name, [fnStart, fnEnd] = [0, 0], ptxBlocks = new Map(), ptxasMap = new Map()) {
+  if (ptxBlocks.has(name) || ptxasMap.has(name)) return name;
+
+  // Priority 2: PTX `.loc` source line overlap with kernel `[fnStart, fnEnd]`
+  if (fnStart > 0 && fnEnd >= fnStart) {
+    let bestKey = null;
+    let bestHits = 0;
+    for (const [k, blk] of ptxBlocks.entries()) {
+      const hits = (blk.srcLines || []).filter(ln => ln >= fnStart && ln <= fnEnd).length;
+      if (hits > bestHits) {
+        bestHits = hits;
+        bestKey = k;
+      }
+    }
+    if (bestKey) return bestKey;
   }
 
+  // Priority 3: Itanium C++ mangling token (`_Z<len><name>...`, nested `_ZN...<len><name>...`, templated `_Z<len><name>I...`)
+  const esc = String(name || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const mangledRe = new RegExp(`^_Z(?:N?(?:\\d+[A-Za-z_]\\w*)*)?${name.length}${esc}(?=[A-Z]|$)`);
+  for (const k of ptxBlocks.keys()) {
+    if (mangledRe.test(k)) return k;
+  }
+  for (const k of ptxasMap.keys()) {
+    if (mangledRe.test(k)) return k;
+  }
+  return name;
+}
+
+function prepareCudaEnv(msvcPath = '') {
   let env = process.env;
   const hostArgs = [];
   if (process.platform === 'win32') {
@@ -141,47 +232,122 @@ export function compileWithCuda(srcFile, workDir, arch = 'sm_86', { nvccPath = '
       // Let nvcc attempt default host compiler discovery
     }
   }
+  return { env, hostArgs };
+}
 
+export function compileWithCuda(srcFile, workDir, arch = 'sm_86', { nvccPath = '', msvcPath = '', extraFlags = [], targetFile = null } = {}) {
+  const nvccBin = resolveNvccBin(nvccPath);
+  if (!nvccBin) {
+    throw new Error('CUDA nvcc not found. Install CUDA Toolkit or set "mouselens.nvccPath" in VS Code settings.');
+  }
+
+  const { env, hostArgs } = prepareCudaEnv(msvcPath);
   const cubinPath = path.join(workDir, `out_${arch}.cubin`);
   const ptxPath = path.join(workDir, `out_${arch}.ptx`);
 
-  const cubinRes = spawnSync(
-    nvccBin,
-    [...hostArgs, '-cubin', `-arch=${arch}`, '-Xptxas', '-v', ...extraFlags, '-o', cubinPath, srcFile],
-    { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
-  );
-  if (cubinRes.error || cubinRes.status !== 0) {
-    const detail = (cubinRes.stderr || cubinRes.stdout || cubinRes.error?.message || 'nvcc failed').trim();
-    throw new Error(`nvcc -cubin failed: ${detail.slice(0, 260)}`);
-  }
-
-  const ptxRes = spawnSync(
+  // Single frontend pass: compile to PTX with -lineinfo first
+  const ptxRes = runProcessSync(
     nvccBin,
     [...hostArgs, '-ptx', `-arch=${arch}`, '-lineinfo', ...extraFlags, '-o', ptxPath, srcFile],
-    { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
+    { env }
   );
   if (ptxRes.error || ptxRes.status !== 0) {
     const detail = (ptxRes.stderr || ptxRes.stdout || ptxRes.error?.message || 'nvcc -ptx failed').trim();
     throw new Error(`nvcc -ptx failed: ${detail.slice(0, 260)}`);
   }
 
-  const ptxasCombined = `${cubinRes.stdout || ''}\n${cubinRes.stderr || ''}`;
-  const ptxText = fs.readFileSync(ptxPath, 'utf8');
+  // Run ptxas -v directly on PTX (avoids parsing C++/CUDA frontend twice); fallback to nvcc -cubin if ptxas unavailable
+  const ptxasBin = resolvePtxasBin(nvccBin);
+  let ptxasCombined = '';
+  if (ptxasBin) {
+    const asRes = runProcessSync(ptxasBin, ['-v', `-arch=${arch}`, ptxPath, '-o', cubinPath], { env });
+    if (asRes.error || asRes.status !== 0) {
+      const detail = (asRes.stderr || asRes.stdout || asRes.error?.message || 'ptxas failed').trim();
+      throw new Error(`ptxas -v failed: ${detail.slice(0, 260)}`);
+    }
+    ptxasCombined = `${asRes.stdout || ''}\n${asRes.stderr || ''}`;
+  } else {
+    const cubinRes = runProcessSync(
+      nvccBin,
+      [...hostArgs, '-cubin', `-arch=${arch}`, '-Xptxas', '-v', ...extraFlags, '-o', cubinPath, srcFile],
+      { env }
+    );
+    if (cubinRes.error || cubinRes.status !== 0) {
+      const detail = (cubinRes.stderr || cubinRes.stdout || cubinRes.error?.message || 'nvcc failed').trim();
+      throw new Error(`nvcc -cubin failed: ${detail.slice(0, 260)}`);
+    }
+    ptxasCombined = `${cubinRes.stdout || ''}\n${cubinRes.stderr || ''}`;
+  }
 
+  const ptxText = fs.readFileSync(ptxPath, 'utf8');
   return {
     adapter: 'cuda',
     arch,
     compiler: `nvcc -arch=${arch} (ptxas -v)`,
     ptxasMap: parsePtxasReport(ptxasCombined),
-    ptxBlocks: parsePtxEntries(ptxText)
+    ptxBlocks: parsePtxEntries(ptxText, targetFile || path.basename(srcFile))
+  };
+}
+
+export async function compileWithCudaAsync(srcFile, workDir, arch = 'sm_86', { nvccPath = '', msvcPath = '', extraFlags = [], targetFile = null, signal = null } = {}) {
+  const nvccBin = resolveNvccBin(nvccPath);
+  if (!nvccBin) {
+    throw new Error('CUDA nvcc not found. Install CUDA Toolkit or set "mouselens.nvccPath" in VS Code settings.');
+  }
+
+  const { env, hostArgs } = prepareCudaEnv(msvcPath);
+  const cubinPath = path.join(workDir, `out_${arch}.cubin`);
+  const ptxPath = path.join(workDir, `out_${arch}.ptx`);
+
+  const ptxRes = await runProcessAsync(
+    nvccBin,
+    [...hostArgs, '-ptx', `-arch=${arch}`, '-lineinfo', ...extraFlags, '-o', ptxPath, srcFile],
+    { env, signal }
+  );
+  if (ptxRes.error || ptxRes.status !== 0) {
+    const detail = (ptxRes.stderr || ptxRes.stdout || ptxRes.error?.message || 'nvcc -ptx failed').trim();
+    throw new Error(`nvcc -ptx failed: ${detail.slice(0, 260)}`);
+  }
+
+  const ptxasBin = resolvePtxasBin(nvccBin);
+  let ptxasCombined = '';
+  if (ptxasBin) {
+    const asRes = await runProcessAsync(ptxasBin, ['-v', `-arch=${arch}`, ptxPath, '-o', cubinPath], { env, signal });
+    if (asRes.error || asRes.status !== 0) {
+      const detail = (asRes.stderr || asRes.stdout || asRes.error?.message || 'ptxas failed').trim();
+      throw new Error(`ptxas -v failed: ${detail.slice(0, 260)}`);
+    }
+    ptxasCombined = `${asRes.stdout || ''}\n${asRes.stderr || ''}`;
+  } else {
+    const cubinRes = await runProcessAsync(
+      nvccBin,
+      [...hostArgs, '-cubin', `-arch=${arch}`, '-Xptxas', '-v', ...extraFlags, '-o', cubinPath, srcFile],
+      { env, signal }
+    );
+    if (cubinRes.error || cubinRes.status !== 0) {
+      const detail = (cubinRes.stderr || cubinRes.stdout || cubinRes.error?.message || 'nvcc failed').trim();
+      throw new Error(`nvcc -cubin failed: ${detail.slice(0, 260)}`);
+    }
+    ptxasCombined = `${cubinRes.stdout || ''}\n${cubinRes.stderr || ''}`;
+  }
+
+  const ptxText = fs.readFileSync(ptxPath, 'utf8');
+  return {
+    adapter: 'cuda',
+    arch,
+    compiler: `nvcc -arch=${arch} (ptxas -v)`,
+    ptxasMap: parsePtxasReport(ptxasCombined),
+    ptxBlocks: parsePtxEntries(ptxText, targetFile || path.basename(srcFile))
   };
 }
 
 export function matchCudaKernelPost(kernelEntry, buildResult) {
   const pre = kernelEntry.preCompile;
   const name = kernelEntry.fnName;
-  const ptxas = buildResult.ptxasMap.get(name) || { registers: 0, spillStores: 0, spillLoads: 0, smemBytes: 0, barriers: 0 };
-  const ptx = buildResult.ptxBlocks.get(name) || null;
+  const fnLines = kernelEntry.source?.fnLines || kernelEntry.source?.loopLines || [0, 0];
+  const matchedKey = resolveKernelKey(name, fnLines, buildResult.ptxBlocks, buildResult.ptxasMap);
+  const ptxas = buildResult.ptxasMap.get(matchedKey) || { registers: 0, spillStores: 0, spillLoads: 0, smemBytes: 0, barriers: 0 };
+  const ptx = buildResult.ptxBlocks.get(matchedKey) || null;
 
   const isSharedTile = pre.shape === 'shared-tile';
   const obsStride = isSharedTile ? 1 : Math.max(pre.strideElems || 1, ptx ? ptx.ptxStrideElems : 1);
@@ -212,6 +378,7 @@ export function matchCudaKernelPost(kernelEntry, buildResult) {
   return {
     status: ptx ? 'observed' : 'unmatched',
     compiler: buildResult.compiler,
+    mangledName: matchedKey,
     warpWidth: 32,
     lanes: activeWarpLanes,
     activeLanes: activeWarpLanes,

@@ -1,0 +1,240 @@
+/**
+ * mouselens · DWARF `.file`/`.loc` Per-Loop Assembly Analyzer (Clang & GCC · x86_64 & ARM64 NEON)
+ * - Parses DWARF v4 & v5 `.file` tables first so inlined system headers (`<vector>`, `<cmath>`)
+ *   never collide with user source or header line numbers.
+ * - Attributes instructions strictly to `[lStart, lEnd]` of the target file to compute loop-local
+ *   `stackSpills`, `gatherScatterOps`, `arithIntensity`, `guardBranches`, and `{ srcLine, text }`.
+ */
+import path from 'node:path';
+
+function normFile(p) {
+  return String(p || '').replace(/\\/g, '/').toLowerCase();
+}
+
+export function matchesTargetFile(candidatePath, targetFile) {
+  if (!targetFile) return true;
+  if (Array.isArray(targetFile)) {
+    return targetFile.length === 0 || targetFile.some(t => matchesTargetFile(candidatePath, t));
+  }
+  if (!candidatePath) return false;
+  const cand = normFile(candidatePath);
+  const targ = normFile(targetFile);
+  if (cand === targ) return true;
+  const targBase = path.basename(targ);
+  const candBase = path.basename(cand);
+  if (candBase !== targBase) return false;
+  // If target includes parent dir segments, verify suffix when candidate also has path segments
+  if (targ.includes('/') && cand.includes('/')) {
+    return cand.endsWith('/' + targ) || targ.endsWith('/' + cand) || cand.endsWith(targ) || targ.endsWith(cand);
+  }
+  return true;
+}
+
+/**
+ * Parses DWARF v4 (`.file 1 "foo.cpp"`) and DWARF v5 (`.file 1 "/dir" "foo.cpp"`) tables.
+ */
+export function parseDwarfFileTable(asmText) {
+  const table = new Map();
+  for (const raw of String(asmText || '').split(/\r?\n/)) {
+    const t = raw.trim();
+    if (!t.startsWith('.file')) continue;
+    // DWARF v5: .file <id> "<dir>" "<file>" [md5 ...]
+    const v5 = t.match(/^\.file\s+(\d+)\s+"([^"]*)"\s+"([^"]+)"/);
+    if (v5) {
+      const id = parseInt(v5[1], 10);
+      const joined = v5[2] ? `${v5[2].replace(/\/$/, '')}/${v5[3]}` : v5[3];
+      table.set(id, joined);
+      continue;
+    }
+    // DWARF v4: .file <id> "<path>"
+    const v4 = t.match(/^\.file\s+(\d+)\s+"([^"]+)"/);
+    if (v4) {
+      table.set(parseInt(v4[1], 10), v4[2]);
+    }
+  }
+  return table;
+}
+
+export function findTargetFileIds(fileTable, targetFile) {
+  if (!fileTable || fileTable.size === 0 || !targetFile) return null;
+  const ids = new Set();
+  for (const [id, fPath] of fileTable.entries()) {
+    if (matchesTargetFile(fPath, targetFile)) ids.add(id);
+  }
+  return ids;
+}
+
+/**
+ * Parses `.s` assembly into source-line attributed instructions filtered strictly to `targetFile`.
+ */
+export function parseDwarfAsm(asmText, targetFile = null) {
+  const fileTable = parseDwarfFileTable(asmText);
+  const targetIds = findTargetFileIds(fileTable, targetFile);
+  const instructions = []; // { fileId, srcLine, text, isPrologue, rawComment }
+
+  let curFileId = null;
+  let curLine = null;
+  let inFuncPrologue = false;
+  let insnSinceLabel = 0;
+
+  for (const raw of String(asmText || '').split(/\r?\n/)) {
+    const t = raw.trim();
+    if (!t) continue;
+
+    // Function entry label
+    if (/^[A-Za-z_.$][\w.$@]*:$/.test(t)) {
+      if (!t.startsWith('.L') && !t.startsWith('LBB')) {
+        inFuncPrologue = true;
+        insnSinceLabel = 0;
+      }
+      continue;
+    }
+
+    const locM = t.match(/^\.loc\s+(\d+)\s+(\d+)(?:\s+\d+)?/);
+    if (locM) {
+      curFileId = parseInt(locM[1], 10);
+      curLine = parseInt(locM[2], 10);
+      continue;
+    }
+
+    // Skip assembler directives and pure comments
+    if (t.startsWith('.') || t.startsWith('#') || t.startsWith('//') || t.startsWith(';')) continue;
+
+    insnSinceLabel++;
+    if (insnSinceLabel > 8) inFuncPrologue = false;
+
+    const belongs = targetIds === null
+      ? (curLine !== null)
+      : (curFileId !== null && targetIds.has(curFileId));
+
+    if (!belongs || !curLine) continue;
+
+    instructions.push({
+      fileId: curFileId,
+      srcLine: curLine,
+      text: t,
+      isPrologue: inFuncPrologue
+    });
+  }
+
+  return { fileTable, targetIds, instructions };
+}
+
+/**
+ * Extracts loop-local mechanical metrics and `{ srcLine, text }` lines for `[lStart, lEnd]`.
+ */
+export function analyzeLoopDwarfAsm(parsedAsm, [lStart, lEnd], elemBytes = 4) {
+  if (!parsedAsm || !Array.isArray(parsedAsm.instructions) || parsedAsm.instructions.length === 0) {
+    return null;
+  }
+
+  const loopInsns = [];
+  let firstIdx = -1;
+  for (let i = 0; i < parsedAsm.instructions.length; i++) {
+    const insn = parsedAsm.instructions[i];
+    if (insn.srcLine >= lStart && insn.srcLine <= lEnd) {
+      if (firstIdx === -1) firstIdx = i;
+      loopInsns.push(insn);
+    }
+  }
+
+  if (loopInsns.length === 0) return null;
+
+  // Count pre-loop alias/bounds guard branches in a small window before loop entry
+  let guardBranches = 0;
+  if (firstIdx > 0) {
+    const preStart = Math.max(0, firstIdx - 18);
+    for (let i = preStart; i < firstIdx; i++) {
+      const txt = parsedAsm.instructions[i].text;
+      if (/^\s*(?:ja|jae|jb|jbe|b\.hi|b\.hs|b\.lo|b\.ls)\b/i.test(txt)) {
+        guardBranches++;
+      }
+    }
+  }
+
+  let hasZmm = false;
+  let hasYmm = false;
+  let hasPackedXmm = false;
+  let hasNeonVec = false;
+  let hasFma = false;
+  let hasBranchlessMask = false;
+  let stackSpills = 0;
+  let gatherScatterOps = 0;
+  let vecFlops = 0;
+  let scalarFlops = 0;
+  let memOps = 0;
+  let depChain = 0;
+
+  for (const insn of loopInsns) {
+    const txt = insn.text;
+    const op = txt.split(/\s+/)[0].toLowerCase();
+
+    if (/\b%?zmm\d+\b/i.test(txt)) hasZmm = true;
+    else if (/\b%?ymm\d+\b/i.test(txt)) hasYmm = true;
+    else if (/\bv?(?:add|mul|sub|div|max|min|fmadd\d*|movu|mova)(?:ps|pd)\b/i.test(op) && /\b%?xmm\d+\b/i.test(txt)) hasPackedXmm = true;
+    else if (/\bv\d+\.(?:4s|2d|8h)\b/i.test(txt)) hasNeonVec = true;
+
+    // FP ops (x86 AVX/AVX2/AVX-512 & ARM NEON)
+    if (/\bv?fmadd\d*(?:ps|pd)\b|\bfmla\b/i.test(op)) {
+      hasFma = true;
+      const w = hasZmm ? (64 / elemBytes) : (hasYmm ? (32 / elemBytes) : (16 / elemBytes));
+      vecFlops += w * 2;
+    } else if (/\bv?(?:add|mul|sub|div|max|min)(?:ps|pd)\b/i.test(op)) {
+      const w = /\b%?zmm\d+\b/i.test(txt) ? (64 / elemBytes) : (/\b%?ymm\d+\b/i.test(txt) ? (32 / elemBytes) : (16 / elemBytes));
+      vecFlops += w;
+    } else if (/\bf(?:add|mul|sub|div|max|min)\b/i.test(op) && /\bv\d+\.(?:4s|2d)\b/i.test(txt)) {
+      const w = /\.2d\b/i.test(txt) ? 2 : 4;
+      vecFlops += w;
+    } else if (/\bv?fmadd\d*(?:ss|sd)\b|\bfmadd\b/i.test(op)) {
+      hasFma = true;
+      scalarFlops += 2;
+    } else if (/\bv?(?:add|mul|sub|div|max|min)(?:ss|sd)\b/i.test(op) || (/^f(?:add|mul|sub|div)$/.test(op) && /\b[sd]\d+\b/i.test(txt))) {
+      scalarFlops += 1;
+      if (/\b(?:add|mul)(?:ss|sd)\b/i.test(op)) depChain++;
+    }
+
+    // Gather / scatter / shuffle / deinterleave tax (x86 & ARM NEON)
+    if (
+      /^(?:v?gather\w*|v?scatter\w*|v?insertps|v?extractps|v?perm\w*|v?unpck\w*|v?shufp[sd]|v?insertf128|v?extractf128|v?inserti128|v?extracti128)$/i.test(op) ||
+      /^(?:ld[234]|st[234]|tbl|tbx|uzp[12]|zip[12]|trn[12])$/i.test(op)
+    ) {
+      gatherScatterOps++;
+    }
+
+    // Branchless predication
+    if (/^(?:v?cmp\w*|v?blend\w*|v?maxp[sd]|v?minp[sd]|cmov\w*|csel|fcsel|bsl|bit|bif)$/i.test(op)) {
+      hasBranchlessMask = true;
+    }
+
+    // Loop-local stack spill/reload ONLY (exclude function prologue push/sub)
+    const isStackComment = /#\s*\d+-byte\s+(?:Folded\s+)?(?:Spill|Reload)/i.test(txt);
+    const isStackMem = !insn.isPrologue && !/^(?:push|pop|sub|add|lea|stp|ldp)\b/i.test(op)
+      && (/\(%rsp\)|\[rsp\b|\[sp,\s*#/i.test(txt));
+    if (isStackComment || isStackMem) {
+      stackSpills++;
+    } else if (/\(%r|\(%e|\[r|\[x\d+|\[w\d+/i.test(txt) && !/^(?:lea|cmp|test|nop)\b/i.test(op)) {
+      memOps++;
+    }
+  }
+
+  const regBits = hasZmm ? 512 : (hasYmm ? 256 : ((hasPackedXmm || hasNeonVec) ? 128 : (elemBytes * 8)));
+  const observedLanes = Math.max(1, Math.round(regBits / (elemBytes * 8)));
+  const totalFlops = vecFlops + scalarFlops;
+  const memBytes = Math.max(elemBytes, memOps * (observedLanes * elemBytes));
+  const arithIntensity = Number((totalFlops / Math.max(1, memBytes)).toFixed(3));
+
+  const asmLines = loopInsns.slice(0, 40).map(x => ({ srcLine: x.srcLine, text: x.text }));
+  return {
+    regBits,
+    observedLanes,
+    hasFma,
+    hasBranchlessMask,
+    stackSpills,
+    gatherScatterOps,
+    guardBranches,
+    depChain,
+    arithIntensity,
+    hotLoopAsm: asmLines.map(x => x.text),
+    asmLines
+  };
+}
