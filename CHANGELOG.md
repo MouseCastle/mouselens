@@ -4,6 +4,13 @@ All notable changes to `mouselens` are documented here.
 Package versions (`package.json` & `packages/vscode/package.json`) follow Lockstep SemVer (`0.MINOR.PATCH` pre-1.0).
 `IR_SCHEMA_VERSION` (`packages/core/ir.mjs`) is bumped independently only when the IR schema contract changes.
 
+## [0.4.3] - 2026-12-16
+- **Semantic & Data-Contract Integrity Guardrail (`pre-ast.mjs`, `fixes.mjs`, `delta.mjs`, `extension.js`)**:
+  - **AST Safety & Intentional Pragma (`pre-ast.mjs`)**: Added `// mouselens: intentional` / `keep-stride` pragma detection (`intentionalContract`), 2D `__shared__` pointer/cast/`sizeof`/helper escape verification (`sharedPadSafe`), and 2D/3D in-place self-write detection (`hasInPlaceDependence`).
+  - **Contract-Aware Prescription Taxonomy (`fixes.mjs`)**: Classified all hints into `SAFE_LOCAL`, `BLOCK_UNSAFE`, `CONTRACT_LAYOUT`, `GUARD_PRECISION`, and `GUARD_ALIAS` with accurate `labelPrefix` (`Fix [local-safe]` / `Blocked [unsafe]` / `Tradeoff [data|fp|alias-contract]`), blocking unsafe 1-click shared padding or in-place loop swaps and returning `[]` for `intentionalContract` loops.
+  - **Before → After Contract-Drift Detector (`delta.mjs`)**: Added `computeContractDrift` and `computeLoopDelta` to flag `STRIDE_CONTRACT_CHANGED`, `ALIAS_CONTRACT_TIGHTENED`, `PRECISION_CONTRACT_CHANGED`, and `BRANCH_CONTRACT_CHANGED` (`⚠ verify-contract`), while marking out-of-place 2D/3D loop interchange as `✓ contract-safe`.
+  - **VS Code Intentional Contract UX (`extension.js`)**: Added calm `infoDeco` (`ℹ ... [strided:intentional]`), accurate Hover `labelPrefix` + `⚠ Contract Check:` line, and a 1-click Quick Fix to insert `// mouselens: intentional`.
+
 ## [0.4.2] - 2026-12-16
 - **Compiler Locale Pinning & Localized MSVC Resilience (`proc.mjs`, `msvc.mjs`)**:
   - Pinned default `LC_ALL=C`, `LANG=C`, `LANGUAGE=C`, `VSLANG=1033` in `runProcessSync` and `runProcessAsync` (and routed sync `compileWithMsvc` through `runProcessSync`).
