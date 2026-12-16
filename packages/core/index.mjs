@@ -27,7 +27,7 @@ import {
   buildLineDirective
 } from './compile-db.mjs';
 import { computePostDelta, findMatchingBaselineLoop } from './delta.mjs';
-import { loadOverlay, findOverlayFile, getOverlayEntriesForFile, matchOverlayForLine, formatOverlayBadge } from './overlay.mjs';
+import { loadOverlay, findOverlayFile, getOverlayEntriesForFile, matchOverlayForLine, reanchorOverlayEntries, formatOverlayBadge } from './overlay.mjs';
 import { computeFixHints } from './fixes.mjs';
 import { parseNcuCsv, parsePerfReport, parseMousetrapReport, writeOverlayJson } from './importers.mjs';
 import { isAbortError } from './proc.mjs';
@@ -49,11 +49,11 @@ export {
   buildLineDirective
 } from './compile-db.mjs';
 export { computePostDelta, findMatchingBaselineLoop } from './delta.mjs';
-export { loadOverlay, findOverlayFile, getOverlayEntriesForFile, matchOverlayForLine, formatOverlayBadge } from './overlay.mjs';
+export { loadOverlay, findOverlayFile, getOverlayEntriesForFile, matchOverlayForLine, reanchorOverlayEntries, formatOverlayBadge } from './overlay.mjs';
 export { computeFixHints } from './fixes.mjs';
 export { parseNcuCsv, parsePerfReport, parseMousetrapReport, writeOverlayJson } from './importers.mjs';
 export { isAbortError } from './proc.mjs';
-export { IR_SCHEMA_VERSION, TARGET_PROFILES, hashSource, computeMemUtil, isCudaFile, detectTargetKind } from './ir.mjs';
+export { IR_SCHEMA_VERSION, TARGET_PROFILES, CUDA_SM_SPECS, getCudaSmSpec, computeIdealLanes, hashSource, computeMemUtil, isCudaFile, detectTargetKind } from './ir.mjs';
 
 function selectCpuAdapter({ compiler = 'auto', compileCtx = null, msvcPath = '', clangPath = '', gccPath = '' } = {}) {
   if (compiler && compiler !== 'auto') return compiler;

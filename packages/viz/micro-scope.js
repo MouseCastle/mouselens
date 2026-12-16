@@ -35,7 +35,7 @@
 
   function drawMicroScope(canvas, state, simTime) {
     if (!canvas || !state || !state.pre) return;
-    const { pre, post = null, dirty = false, overlap = false } = state;
+    const { pre, post = null, basePost = null, hardware = null, dirty = false, overlap = false } = state;
     const targetKind = state.targetKind || (state.loop && state.loop.targetKind) || (pre.shape === 'gpu-map' || pre.shape === 'shared-tile' ? 'gpu' : 'cpu');
     const C = readPalette(canvas.ownerDocument || document);
 
@@ -49,7 +49,7 @@
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, W, H);
 
-    // Helper: 3-bar Baseline Comparison Gauge vs 100% Hardware Ideal Peak
+    // Helper: 3-bar Baseline Comparison Gauge vs 100% Hardware Ideal Peak (+ Before->After Ghost Marker)
     function drawBaselineGauges(y0, rows) {
       const lx = 44, barW = W - lx - 96;
       ctx.save();
@@ -76,8 +76,32 @@
         ctx.strokeRect(lx, y + 1, barW, 10);
 
         const frac = Math.max(0.03, Math.min(1, row.frac));
+        const curX = lx + barW * frac;
         ctx.fillStyle = row.color;
         ctx.fillRect(lx, y + 1, barW * frac, 10);
+
+        if (row.baseFrac != null && Number.isFinite(Number(row.baseFrac))) {
+          const bf = Math.max(0.03, Math.min(1, Number(row.baseFrac)));
+          const baseX = lx + barW * bf;
+          ctx.save();
+          if (Math.abs(curX - baseX) >= 1.5) {
+            ctx.strokeStyle = curX > baseX ? C.teal : C.orange;
+            ctx.lineWidth = 1.4;
+            ctx.setLineDash([2, 1.5]);
+            ctx.beginPath();
+            ctx.moveTo(baseX, y + 6);
+            ctx.lineTo(curX, y + 6);
+            ctx.stroke();
+            ctx.setLineDash([]);
+          }
+          ctx.strokeStyle = C.navy;
+          ctx.lineWidth = 1.8;
+          ctx.beginPath();
+          ctx.moveTo(baseX, y - 0.5);
+          ctx.lineTo(baseX, y + 12.5);
+          ctx.stroke();
+          ctx.restore();
+        }
 
         ctx.font = '700 9px monospace';
         ctx.fillStyle = row.textColor || C.navy;
@@ -212,10 +236,20 @@
       const memEff = isBank ? (1 / bankWay) : sectorUtil;
       const laneEff = activeLanes / 32;
       const roofFrac = Math.min(1, Math.log10(1 + (bn.arithIntensity || 0) * 4) / Math.log10(1 + 40));
+      let baseMemEff = null, baseLaneEff = null, baseRoofFrac = null;
+      if (basePost) {
+        const bBank = basePost.bankConflictWay || 1;
+        const bSec = basePost.sectorUtil != null ? basePost.sectorUtil : 1;
+        baseMemEff = isBank ? (1 / bBank) : bSec;
+        baseLaneEff = (basePost.activeLanes != null ? basePost.activeLanes : 32) / 32;
+        const bAi = (basePost.bottleneck && basePost.bottleneck.arithIntensity) || 0;
+        baseRoofFrac = Math.min(1, Math.log10(1 + bAi * 4) / Math.log10(1 + 40));
+      }
       drawBaselineGauges(96, [
         {
           label: isBank ? 'Bank' : 'Mem',
           frac: memEff,
+          baseFrac: baseMemEff,
           color: memEff >= 0.9 ? C.teal : C.orange,
           textColor: memEff >= 0.9 ? C.teal : C.orange,
           valueText: isBank
@@ -225,6 +259,7 @@
         {
           label: 'Warp',
           frac: laneEff,
+          baseFrac: baseLaneEff,
           color: laneEff >= 0.9 ? C.teal : C.orange,
           textColor: laneEff >= 0.9 ? C.teal : C.orange,
           valueText: activeLanes + '/32 (' + (isDiv ? '2× pass' : '1× pass') + ')'
@@ -232,24 +267,29 @@
         {
           label: 'Roof',
           frac: roofFrac,
+          baseFrac: baseRoofFrac,
           color: isCompute ? C.teal : C.blue,
           textColor: isCompute ? C.teal : C.blue,
-          valueText: 'AI ' + (bn.arithIntensity != null ? bn.arithIntensity : 0) + (isCompute ? ' [Peak]' : ' [Mem]')
+          valueText: 'AI ' + (bn.arithIntensity != null ? bn.arithIntensity : 0) + (post.usesTensorCore ? ' [TC]' : (isCompute ? ' [Peak]' : ' [Mem]'))
         }
       ]);
       return;
     }
 
     // =========================================================================
-    // CPU VISUALIZER: 1D / AoS / 2D + 3-Axis Hardware Peak Baseline Gauges
+    // CPU VISUALIZER: 1D / AoS / 2D + Dynamic SIMD + 3-Axis Baseline Gauges
     // =========================================================================
+    const elemBytes = (pre && pre.elemBytes) || 4;
+    const hwRegBits = (hardware && hardware.regBits) || ((post && post.regBits >= 512) ? 512 : 256);
+    const idealLanes = Math.max(1, Math.round(hwRegBits / (elemBytes * 8)));
+    const isaLabel = (hardware && hardware.isaLabel) || (hwRegBits >= 512 ? 'AVX-512' : (hwRegBits <= 128 ? 'NEON' : 'AVX2'));
     const is2D = pre.dims === 2;
     const isMap = pre.shape === 'map';
     const stride = dirty ? pre.strideElems : (post ? post.strideElems : pre.strideElems);
     const effLanes = dirty ? 1 : (post ? ((post.guardBranches > 0 && overlap) ? 1 : post.lanes) : 1);
     const bn = (!dirty && post && post.bottleneck) ? post.bottleneck : { primary: 'mem-bw', arithIntensity: 0.25, gatherScatterOps: 0 };
     const isGather = !dirty && bn.primary === 'gather-scatter';
-    const isVec = !dirty && effLanes >= 8;
+    const isVec = !dirty && effLanes >= idealLanes;
     const accent = dirty ? C.blue : (isGather ? C.orange : (isVec ? C.teal : C.orange));
     const accentFill = dirty ? C.blueFill : (isGather ? C.orangeFill : (isVec ? C.tealFill : C.orangeFill));
 
@@ -288,16 +328,16 @@
         ctx.restore();
         return;
       }
-      const dGap = Math.min(18, (rw - 12) / 7);
-      const bx = rx + (rw - dGap * 7) / 2;
+      const dGap = idealLanes > 1 ? Math.min(20, (rw - 12) / (idealLanes - 1)) : 0;
+      const bx = rx + (rw - dGap * (idealLanes - 1)) / 2;
       ctx.textAlign = 'center'; ctx.fillStyle = C.muted;
-      ctx.fillText('AVX2 ' + effLanes + '/8', rx + rw / 2, 34);
-      for (let i = 0; i < 8; i++) {
+      ctx.fillText(isaLabel + ' ' + effLanes + '/' + idealLanes, rx + rw / 2, 34);
+      for (let i = 0; i < idealLanes; i++) {
         if (i < effLanes) {
           ctx.fillStyle = accent; ctx.globalAlpha = 0.35 + 0.65 * pulse;
-          ctx.beginPath(); ctx.arc(bx + i * dGap, 54, 4.5 + 1.2 * pulse, 0, Math.PI * 2); ctx.fill(); ctx.globalAlpha = 1;
+          ctx.beginPath(); ctx.arc(bx + i * dGap, 54, (idealLanes > 8 ? 3.2 : 4.5) + 1.0 * pulse, 0, Math.PI * 2); ctx.fill(); ctx.globalAlpha = 1;
         } else {
-          ctx.strokeStyle = C.border; ctx.beginPath(); ctx.arc(bx + i * dGap, 54, 3.2, 0, Math.PI * 2); ctx.stroke();
+          ctx.strokeStyle = C.border; ctx.beginPath(); ctx.arc(bx + i * dGap, 54, idealLanes > 8 ? 2.4 : 3.2, 0, Math.PI * 2); ctx.stroke();
         }
       }
       ctx.textAlign = 'left';
@@ -331,10 +371,10 @@
         const topNote = isGather
           ? 'AoS ' + post.stepBytes + 'B stride · gather/perm ×' + (bn.gatherScatterOps || 0) + '  (baseline: 0)'
           : (stride > 1
-            ? 'stride ' + post.stepBytes + 'B · ' + Math.round((1 - (post.cacheUtil || 0.125)) * 100) + '% line wasted  (baseline: 4B)'
+            ? 'stride ' + post.stepBytes + 'B · ' + Math.round((1 - (post.cacheUtil || 0.125)) * 100) + '% line wasted  (baseline: ' + elemBytes + 'B)'
             : (isVec
-              ? '64B contiguous · ' + effLanes + '/8 AVX2  (baseline: 8/8)'
-              : 'scalar 1/8 · 7 lanes idle  (baseline: 8/8)'));
+              ? '64B contiguous · ' + effLanes + '/' + idealLanes + ' ' + isaLabel + '  (baseline: ' + idealLanes + '/' + idealLanes + ')'
+              : 'scalar ' + effLanes + '/' + idealLanes + ' · ' + Math.max(0, idealLanes - effLanes) + ' lanes idle  (baseline: ' + idealLanes + '/' + idealLanes + ')'));
         ctx.fillText(topNote, lx, 11);
       }
 
@@ -350,7 +390,9 @@
         if (actSet.has(i)) { ctx.fillStyle = accent; ctx.fillRect(cxOf(i) + 0.6, 19, cw - 1.2, 13); }
       }
 
-      const midY = 64, dGap = 24, bankX = lx + (tw - dGap * 7) / 2;
+      const midY = 64;
+      const dGap = idealLanes > 1 ? Math.min(34, (tw - 48) / (idealLanes - 1)) : 0;
+      const bankX = lx + (tw - dGap * (idealLanes - 1)) / 2;
       if (dirty || !post) {
         const bw = 216, bh = 22, bx = lx + (tw - bw) / 2;
         ctx.save();
@@ -364,7 +406,7 @@
       }
 
       ctx.fillStyle = C.muted; ctx.textAlign = 'right';
-      ctx.fillText('avx2', lx - 6, midY + 3); ctx.textAlign = 'left';
+      ctx.fillText(isaLabel.toLowerCase(), lx - 6, midY + 3); ctx.textAlign = 'left';
       if (post.guardBranches > 0) {
         const gx = lx + 12;
         ctx.fillStyle = overlap ? C.orange : C.plum;
@@ -377,46 +419,59 @@
         ctx.fillText(post.hasFma ? 'FMA' : 'MASK', W - 8, midY + 3); ctx.textAlign = 'left';
       }
       act.forEach((idx, li) => {
-        if (li >= 8) return;
+        if (li >= idealLanes) return;
         ctx.strokeStyle = accent; ctx.globalAlpha = 0.35;
         ctx.beginPath(); ctx.moveTo(cxOf(idx) + cw / 2, 34); ctx.lineTo(bankX + li * dGap, midY - 7); ctx.stroke();
         ctx.globalAlpha = 1;
       });
-      for (let i = 0; i < 8; i++) {
+      for (let i = 0; i < idealLanes; i++) {
         const lit = i < effLanes;
         const col = isMerge ? C.plum : accent;
         if (lit) {
           ctx.fillStyle = col; ctx.globalAlpha = 0.35 + 0.65 * pulse;
-          ctx.beginPath(); ctx.arc(bankX + i * dGap, midY, 4.8 + 1.4 * pulse, 0, Math.PI * 2); ctx.fill(); ctx.globalAlpha = 1;
+          ctx.beginPath(); ctx.arc(bankX + i * dGap, midY, (idealLanes > 8 ? 3.5 : 4.8) + 1.1 * pulse, 0, Math.PI * 2); ctx.fill(); ctx.globalAlpha = 1;
         } else {
-          ctx.strokeStyle = C.border; ctx.beginPath(); ctx.arc(bankX + i * dGap, midY, 3.4, 0, Math.PI * 2); ctx.stroke();
+          ctx.strokeStyle = C.border; ctx.beginPath(); ctx.arc(bankX + i * dGap, midY, idealLanes > 8 ? 2.5 : 3.4, 0, Math.PI * 2); ctx.stroke();
         }
       }
     }
 
-    // Bottom 3-Axis Hardware Peak Baseline Gauges (CPU POST)
+    // Bottom 3-Axis Hardware Peak Baseline Gauges (CPU POST + optional Before Ghost Markers)
     if (!dirty && post) {
       const cacheUtil = post.cacheUtil != null ? post.cacheUtil : 1;
       const ai = bn.arithIntensity != null ? bn.arithIntensity : 0.25;
       const cleanEff = isGather ? Math.max(0.08, 1 / (1 + (bn.gatherScatterOps || 0) / 4)) : Math.min(1, ai / 1.5);
+      let baseCacheUtil = null, baseSimdFrac = null, baseCleanEff = null;
+      if (basePost) {
+        baseCacheUtil = basePost.cacheUtil != null ? basePost.cacheUtil : 1;
+        baseSimdFrac = Math.min(1, (basePost.lanes || 1) / idealLanes);
+        const bBn = basePost.bottleneck || {};
+        const bIsGather = bBn.primary === 'gather-scatter';
+        baseCleanEff = bIsGather
+          ? Math.max(0.08, 1 / (1 + (bBn.gatherScatterOps || 0) / 4))
+          : Math.min(1, (bBn.arithIntensity || 0) / 1.5);
+      }
       drawBaselineGauges(96, [
         {
           label: 'Cache',
           frac: cacheUtil,
+          baseFrac: baseCacheUtil,
           color: cacheUtil >= 0.9 ? C.teal : C.orange,
           textColor: cacheUtil >= 0.9 ? C.teal : C.orange,
           valueText: Math.round(cacheUtil * 100) + '% (s' + stride + ')'
         },
         {
           label: 'SIMD',
-          frac: effLanes / 8,
-          color: effLanes >= 8 && !isGather ? C.teal : C.orange,
-          textColor: effLanes >= 8 && !isGather ? C.teal : C.orange,
-          valueText: effLanes + '/8' + (isGather ? ' (gather!)' : (post.guardBranches > 0 && overlap ? ' (alias!)' : ''))
+          frac: Math.min(1, effLanes / idealLanes),
+          baseFrac: baseSimdFrac,
+          color: effLanes >= idealLanes && !isGather ? C.teal : C.orange,
+          textColor: effLanes >= idealLanes && !isGather ? C.teal : C.orange,
+          valueText: effLanes + '/' + idealLanes + (isGather ? ' (gather!)' : (post.guardBranches > 0 && overlap ? ' (alias!)' : ''))
         },
         {
           label: isGather ? 'Clean' : 'Roof',
           frac: cleanEff,
+          baseFrac: baseCleanEff,
           color: isGather ? C.orange : (ai >= 0.5 ? C.teal : C.blue),
           textColor: isGather ? C.orange : (ai >= 0.5 ? C.teal : C.blue),
           valueText: isGather ? ('tax ×' + (bn.gatherScatterOps || 0)) : ('AI ' + ai + ' F/B')

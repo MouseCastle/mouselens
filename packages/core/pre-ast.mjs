@@ -102,12 +102,22 @@ function extractStructSizes(cleanSrc) {
   return sizes;
 }
 
+const CONTROL_KEYWORDS = new Set(['if', 'for', 'while', 'switch', 'catch', 'else', 'return', 'do', 'class', 'struct', 'namespace', 'union', 'enum']);
+
+function inferElemBytes(params = '') {
+  if (/\bdouble\s*(?:\*|__restrict|restrict)/.test(params) || /\bdouble\s*\*/.test(params)) return 8;
+  if (/\b(?:__half|half|__nv_bfloat16|nv_bfloat16|uint16_t|int16_t)\s*\*/.test(params)) return 2;
+  return 4;
+}
+
 function extractFunctions(cleanSrc, rawSrc) {
   const fns = [];
-  const fnRe = /(?:^|\n)\s*(?:static\s+|inline\s+)?(?:void|float|double|int|unsigned|size_t|int32_t|int64_t)\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*\{/g;
+  const fnRe = /(?:^|\n)[ \t]*(?:\[\[[^\]]*\]\]\s*)*(?:template\s*<[^>]*>\s*)?(?:(?:static|inline|constexpr|virtual|explicit|__forceinline|__host__|__device__|extern\s+"C")\s+)*(?:auto|(?:const\s+)?(?:unsigned\s+)?(?:void|float|double|int|unsigned|size_t|int32_t|int64_t|uint32_t|uint64_t|bool|half|__half|__nv_bfloat16|T))\s+([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)\s*\(([^)]*)\)(?:\s*(?:const|noexcept(?:\([^)]*\))?|override|final))*(?:\s*->\s*[^\{;]+)?\s*\{/g;
   let m;
   while ((m = fnRe.exec(cleanSrc)) !== null) {
-    const name = m[1];
+    const rawName = m[1];
+    const shortName = rawName.includes('::') ? rawName.split('::').pop() : rawName;
+    if (CONTROL_KEYWORDS.has(shortName)) continue;
     const params = m[2];
     const openBrace = fnRe.lastIndex - 1;
     const closeBrace = findMatchingBrace(cleanSrc, openBrace);
@@ -115,12 +125,12 @@ function extractFunctions(cleanSrc, rawSrc) {
     const fnStartLine = lineAt(cleanSrc, startOffset);
     const fnEndLine = lineAt(cleanSrc, closeBrace);
 
-    const elemBytes = /\bdouble\s*\*/.test(params) ? 8 : 4;
+    const elemBytes = inferElemBytes(params);
     const ptrCount = (params.match(/\*/g) || []).length;
     const restrictCount = (params.match(/(?:__restrict\b|restrict\b)/g) || []).length;
 
     fns.push({
-      name,
+      name: rawName,
       params,
       startOffset,
       openBrace,
@@ -379,16 +389,17 @@ function extractCudaPhases(snippetClean, startLine, ctx) {
     }
 
     if (/\b__shared__\b/.test(t)) {
-      const arr2d = t.match(/__shared__\s+(float|double|int)\s+[A-Za-z_]\w*\s*\[\s*(\d+)\s*\]\s*\[\s*(\d+)\s*\]/);
-      const arr1d = !arr2d && t.match(/__shared__\s+(float|double|int)\s+[A-Za-z_]\w*\s*\[\s*(\d+)\s*\]/);
+      const arr2d = t.match(/__shared__\s+(float|double|int|half|__half|__nv_bfloat16|nv_bfloat16)\s+[A-Za-z_]\w*\s*\[\s*(\d+)\s*\]\s*\[\s*(\d+)\s*\]/);
+      const arr1d = !arr2d && t.match(/__shared__\s+(float|double|int|half|__half|__nv_bfloat16|nv_bfloat16)\s+[A-Za-z_]\w*\s*\[\s*(\d+)\s*\]/);
       let info = 'smem';
+      const typeBytes = tp => (tp === 'double' ? 8 : (/half|bfloat16/.test(tp) ? 2 : 4));
       if (arr2d) {
-        const eb = arr2d[1] === 'double' ? 8 : 4;
+        const eb = typeBytes(arr2d[1]);
         const bytes = parseInt(arr2d[2], 10) * parseInt(arr2d[3], 10) * eb;
         const sizeStr = bytes >= 1024 ? `${(bytes / 1024).toFixed(bytes % 1024 === 0 ? 0 : 1)}KB` : `${bytes}B`;
         info = `${sizeStr} (${arr2d[2]}×${arr2d[3]})`;
       } else if (arr1d) {
-        const eb = arr1d[1] === 'double' ? 8 : 4;
+        const eb = typeBytes(arr1d[1]);
         const bytes = parseInt(arr1d[2], 10) * eb;
         info = bytes >= 1024 ? `${(bytes / 1024).toFixed(1)}KB` : `${bytes}B`;
       }
@@ -470,7 +481,7 @@ export function parseCudaPreCompile(srcText, fileName = 'kernels.cu') {
   const functions = [];
   const loops = [];
 
-  const kRe = /(?:^|\n)\s*(?:extern\s+"C"\s+)?__global__\s+void\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*\{/g;
+  const kRe = /(?:^|\n)[ \t]*(?:template\s*<[^>]*>\s*)?(?:extern\s+"C"\s+)?__global__\s+(?:__launch_bounds__\s*\([^)]*\)\s+)?void\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*\{/g;
   let km;
   while ((km = kRe.exec(clean)) !== null) {
     const name = km[1];
@@ -482,13 +493,13 @@ export function parseCudaPreCompile(srcText, fileName = 'kernels.cu') {
     const endLine = lineAt(clean, closeBrace);
     const snippetRaw = raw.slice(startOffset, closeBrace + 1);
     const snippetClean = clean.slice(startOffset, closeBrace + 1);
-    const elemBytes = /\bdouble\s*\*/.test(params) ? 8 : 4;
+    const elemBytes = inferElemBytes(params);
 
     // Mechanical CUDA PRE facts
     const mulM = snippetClean.match(/\[\s*[A-Za-z_]\w*\s*\*\s*(\d+)\s*\]/);
     const strideElems = mulM ? Math.max(1, parseInt(mulM[1], 10)) : 1;
     const hasWarpDivergence = /\bif\s*\([^)]*threadIdx\.[xyz]\s*(?:&\s*1|%\s*2)/.test(snippetClean);
-    const shDecl = snippetClean.match(/__shared__\s+(?:float|double|int)\s+([A-Za-z_]\w*)\s*\[\s*(\d+)\s*\]\s*\[\s*(\d+)\s*\]/);
+    const shDecl = snippetClean.match(/__shared__\s+(?:float|double|int|half|__half|__nv_bfloat16|nv_bfloat16)\s+([A-Za-z_]\w*)\s*\[\s*(\d+)\s*\]\s*\[\s*(\d+)\s*\]/);
     const sharedCols = shDecl ? parseInt(shDecl[3], 10) : 0;
     const hasColRead = shDecl
       ? new RegExp(`\\b${shDecl[1]}\\s*\\[\\s*t?x\\s*\\]\\s*\\[\\s*t?y\\s*\\]`).test(snippetClean)

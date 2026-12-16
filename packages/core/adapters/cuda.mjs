@@ -8,7 +8,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { computeMemUtil } from '../ir.mjs';
+import { computeMemUtil, getCudaSmSpec } from '../ir.mjs';
 import { runProcessSync, runProcessAsync } from '../proc.mjs';
 import { resolveMsvcToolchain } from './msvc.mjs';
 import { matchesTargetFile } from './dwarf-asm.mjs';
@@ -160,11 +160,15 @@ export function parsePtxEntries(ptxText, targetFile = null) {
     }
 
     const ldGlobal = (body.match(/\bld\.global\b/g) || []).length;
+    const vecGlobalLoads = (body.match(/\bld\.global\.v[24]\b/g) || []).length;
     const stGlobal = (body.match(/\bst\.global\b/g) || []).length;
     const ldShared = (body.match(/\bld\.shared\b/g) || []).length;
     const stShared = (body.match(/\bst\.shared\b/g) || []).length;
     const fmaOps = (body.match(/\bfma\.rn\.f32\b/g) || []).length;
-    const addMulOps = (body.match(/\b(?:add|mul|sub)\.f32\b/g) || []).length;
+    const halfFmaOps = (body.match(/\bfma\.rn\.(?:f16x2|bf16x2|f16|bf16)\b/g) || []).length;
+    const tensorCoreOps = (body.match(/\b(?:mma\.sync|wgmma\.mma_async)\b/g) || []).length;
+    const asyncCopyOps = (body.match(/\bcp\.async\b/g) || []).length;
+    const addMulOps = (body.match(/\b(?:add|mul|sub)\.(?:f32|f16|f16x2|bf16|bf16x2)\b/g) || []).length;
     const condBranches = (body.match(/@%p\d+\s+bra\b/g) || []).length;
     const shlStrideM = body.match(/shl\.b32\s+%r\d+,\s*%r\d+,\s*(\d+)/);
     const ptxStrideElems = shlStrideM ? (1 << parseInt(shlStrideM[1], 10)) : 1;
@@ -173,10 +177,14 @@ export function parsePtxEntries(ptxText, targetFile = null) {
       mangledName: kName,
       srcLines: [...srcLines],
       ldGlobal,
+      vecGlobalLoads,
       stGlobal,
       ldShared,
       stShared,
       fmaOps,
+      halfFmaOps,
+      tensorCoreOps,
+      asyncCopyOps,
       addMulOps,
       condBranches,
       ptxStrideElems,
@@ -356,13 +364,18 @@ export function matchCudaKernelPost(kernelEntry, buildResult) {
   const bankConflictWay = pre.bankConflictWay || 1;
   const activeWarpLanes = pre.hasBranch ? 16 : 32;
 
+  const smSpec = getCudaSmSpec(buildResult.arch);
   const regsPerThreadAligned = Math.max(8, Math.ceil((ptxas.registers || 8) / 8) * 8);
-  const maxWarpsByRegs = Math.floor(65536 / (regsPerThreadAligned * 32));
-  const maxWarpsBySmem = ptxas.smemBytes > 0 ? Math.floor(102400 / ptxas.smemBytes) * 8 : 48;
-  const occupancyPct = Math.min(100, Math.round((Math.min(48, maxWarpsByRegs, maxWarpsBySmem) / 48) * 100));
+  const maxWarpsByRegs = Math.floor(smSpec.maxRegsPerSm / (regsPerThreadAligned * 32));
+  const maxWarpsBySmem = ptxas.smemBytes > 0 ? Math.floor(smSpec.maxSmemBytes / ptxas.smemBytes) * 8 : smSpec.maxWarpsPerSm;
+  const occupancyPct = Math.min(100, Math.round((Math.min(smSpec.maxWarpsPerSm, maxWarpsByRegs, maxWarpsBySmem) / smSpec.maxWarpsPerSm) * 100));
 
   const loopIters = pre.loopIters || 1;
-  const flopsPerThread = Math.max(1, ((ptx ? ptx.fmaOps : 0) * 2 + (ptx ? ptx.addMulOps : 1)) * loopIters);
+  const tensorCoreOps = ptx ? (ptx.tensorCoreOps || 0) : 0;
+  const halfFmaOps = ptx ? (ptx.halfFmaOps || 0) : 0;
+  const asyncCopyOps = ptx ? (ptx.asyncCopyOps || 0) : 0;
+  const vecGlobalLoads = ptx ? (ptx.vecGlobalLoads || 0) : 0;
+  const flopsPerThread = Math.max(1, ((ptx ? ptx.fmaOps : 0) * 2 + halfFmaOps * 4 + tensorCoreOps * 64 + (ptx ? ptx.addMulOps : 1)) * loopIters);
   const rawGlobalBytes = Math.max(elemBytes, ((ptx ? (ptx.ldGlobal + ptx.stGlobal) : 2) || 2) * elemBytes);
   const effGlobalBytes = rawGlobalBytes / Math.max(0.03125, sectorUtil);
   const arithIntensity = Number((flopsPerThread / effGlobalBytes).toFixed(3));
@@ -373,11 +386,12 @@ export function matchCudaKernelPost(kernelEntry, buildResult) {
   else if (bankConflictWay > 1) primary = 'bank-conflict';
   else if (pre.hasBranch) primary = 'warp-divergence';
   else if (sectorUtil < 0.5) primary = 'uncoalesced';
-  else if (arithIntensity >= 4.0) primary = 'compute';
+  else if (tensorCoreOps > 0 || arithIntensity >= 4.0) primary = 'compute';
 
   return {
     status: ptx ? 'observed' : 'unmatched',
     compiler: buildResult.compiler,
+    arch: smSpec.arch,
     mangledName: matchedKey,
     warpWidth: 32,
     lanes: activeWarpLanes,
@@ -392,6 +406,11 @@ export function matchCudaKernelPost(kernelEntry, buildResult) {
     barriers: ptxas.barriers,
     spillBytes,
     occupancyPct,
+    usesTensorCore: tensorCoreOps > 0,
+    usesAsyncCopy: asyncCopyOps > 0,
+    vecGlobalLoads,
+    tensorCoreOps,
+    halfFmaOps,
     hotLoopAsm: ptx ? ptx.ptxAsm : [],
     asmLines: ptx ? (ptx.asmLines || []) : [],
     epilogueAsm: [],
@@ -403,7 +422,9 @@ export function matchCudaKernelPost(kernelEntry, buildResult) {
       bankConflictWay,
       activeWarpLanes,
       spillBytes,
-      occupancyPct
+      occupancyPct,
+      usesTensorCore: tensorCoreOps > 0,
+      usesAsyncCopy: asyncCopyOps > 0
     }
   };
 }
