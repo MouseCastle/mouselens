@@ -7,7 +7,28 @@ import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { describe, it } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { analyzePre, analyzePost, hasMsvc, resolveMsvcToolchain, hasNvcc, IR_SCHEMA_VERSION } from '../packages/core/index.mjs';
+import {
+  analyzePre,
+  analyzePost,
+  hasMsvc,
+  resolveMsvcToolchain,
+  hasNvcc,
+  IR_SCHEMA_VERSION,
+  resolveCompileContext,
+  formatFlagsForAdapter,
+  parseClangRemarks,
+  parseGccOptInfo,
+  computePostDelta,
+  loadOverlay,
+  findOverlayFile,
+  getOverlayEntriesForFile,
+  matchOverlayForLine,
+  formatOverlayBadge,
+  computeFixHints,
+  parseNcuCsv,
+  parsePerfReport,
+  parseMousetrapReport
+} from '../packages/core/index.mjs';
 import { renderHoverSvg, renderHoverSvgDataUri } from '../packages/viz/micro-svg.mjs';
 import { startServer } from '../packages/cli/mouselens.mjs';
 import { buildVsix } from '../scripts/package-vsix.mjs';
@@ -352,5 +373,247 @@ describe('mouselens CLI server & VS Code extension bundle integrity', () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('mouselens core · compile_commands.json, Clang/GCC parsers, and Baseline Delta', () => {
+  it('discovers compile_commands.json and compiles a real multi-header file with inherited -I and -D flags', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mouselens-cdb-'));
+    try {
+      const incDir = path.join(tmpDir, 'include');
+      const srcDir = path.join(tmpDir, 'src');
+      const buildDir = path.join(tmpDir, 'build');
+      fs.mkdirSync(incDir, { recursive: true });
+      fs.mkdirSync(srcDir, { recursive: true });
+      fs.mkdirSync(buildDir, { recursive: true });
+
+      fs.writeFileSync(path.join(incDir, 'scale_cfg.h'), '#pragma once\ninline float get_scale() { return (float)MY_SCALE; }\n', 'utf8');
+      const cppPath = path.join(srcDir, 'kernel.cpp');
+      const src = [
+        '#include "scale_cfg.h"',
+        'void scale_vec(float* __restrict dst, const float* __restrict src, int n) {',
+        '  const float s = get_scale();',
+        '  for (int i = 0; i < n; ++i) dst[i] = src[i] * s;',
+        '}'
+      ].join('\n');
+      fs.writeFileSync(cppPath, src, 'utf8');
+
+      fs.writeFileSync(path.join(buildDir, 'compile_commands.json'), JSON.stringify([
+        {
+          directory: buildDir,
+          file: cppPath,
+          command: `cl.exe /O2 /I../include /DMY_SCALE=4 /std:c++17 /c "${cppPath}"`
+        }
+      ]), 'utf8');
+
+      const ctx = resolveCompileContext(cppPath, { workspaceRoot: tmpDir });
+      assert.ok(ctx, 'Expected compile_commands.json context');
+      assert.equal(ctx.compilerFamily, 'msvc');
+      assert.ok(ctx.includeDirs.some(d => path.resolve(d) === path.resolve(incDir)));
+      assert.ok(ctx.defines.includes('MY_SCALE=4'));
+      assert.equal(ctx.stdFlag, 'c++17');
+      assert.ok(formatFlagsForAdapter(ctx, 'clang').includes('-DMY_SCALE=4'));
+
+      const ir = analyzePost(src, { fileName: 'kernel.cpp', sourcePath: cppPath, workspaceRoot: tmpDir });
+      assert.equal(ir.compileCommandsUsed, true);
+      assert.equal(ir.loops.length, 1);
+      assert.equal(ir.loops[0].postCompile.precise.lanes, 8);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('parses Clang -Rpass and GCC -fopt-info-vec-all remarks cleanly', () => {
+    const clangOut = [
+      'kernel.cpp:12:3: remark: vectorized loop (vectorization width: 8, interleaved count: 2) [-Rpass=loop-vectorize]',
+      'kernel.cpp:25:3: remark: loop not vectorized: cannot prove it is safe to reorder floating-point operations [-Rpass-analysis=loop-vectorize]'
+    ].join('\n');
+    const cMap = parseClangRemarks(clangOut);
+    assert.equal(cMap.get(12).code, 'VEC');
+    assert.equal(cMap.get(12).lanes, 8);
+    assert.equal(cMap.get(12).interleave, 2);
+    assert.equal(cMap.get(25).code, 'NOVEC');
+    assert.equal(cMap.get(25).reason, 'fp-reduction');
+
+    const gccOut = [
+      'kernel.cpp:12:3: optimized: loop vectorized using 32 byte vectors',
+      'kernel.cpp:25:3: missed: not vectorized: data ref analysis failed'
+    ].join('\n');
+    const gMap = parseGccOptInfo(gccOut);
+    assert.equal(gMap.get(12).code, 'VEC');
+    assert.equal(gMap.get(12).lanes, 8);
+    assert.equal(gMap.get(25).code, 'NOVEC');
+  });
+
+  it('computes CPU & GPU Before/After deltas and flags regressions automatically', () => {
+    const cpuImp = computePostDelta(
+      { lanes: 1, cacheUtil: 0.125, guardBranches: 2, bottleneck: { primary: 'cache-waste', stackSpills: 2 } },
+      { lanes: 8, cacheUtil: 1.0, guardBranches: 0, bottleneck: { primary: 'mem-bw', stackSpills: 0 } },
+      'cpu'
+    );
+    assert.equal(cpuImp.status, 'improved');
+    assert.match(cpuImp.inlineBadge, /1×→8×/);
+    assert.match(cpuImp.inlineBadge, /spill 2→0/);
+
+    const cpuReg = computePostDelta(
+      { lanes: 8, cacheUtil: 1.0, guardBranches: 0, bottleneck: { primary: 'mem-bw', stackSpills: 0 } },
+      { lanes: 1, cacheUtil: 1.0, guardBranches: 0, bottleneck: { primary: 'scalar-fallback', stackSpills: 0 } },
+      'cpu'
+    );
+    assert.equal(cpuReg.status, 'regressed');
+    assert.match(cpuReg.inlineBadge, /REGRESSION/);
+
+    const gpuImp = computePostDelta(
+      { activeLanes: 32, registers: 54, occupancyPct: 50, spillBytes: 24, bankConflictWay: 32, bottleneck: { primary: 'reg-spill' } },
+      { activeLanes: 32, registers: 36, occupancyPct: 75, spillBytes: 0, bankConflictWay: 1, bottleneck: { primary: 'mem-bw' } },
+      'gpu'
+    );
+    assert.equal(gpuImp.status, 'improved');
+    assert.match(gpuImp.inlineBadge, /regs 54→36/);
+    assert.match(gpuImp.inlineBadge, /occ 50%→75%/);
+    assert.match(gpuImp.inlineBadge, /spill 24B→0B/);
+  });
+
+  it('synthesizes POST-line fallback loops when pre-ast misses modern C++ functions (trailing return / lambda)', () => {
+    const modernSrc = [
+      'auto saxpy_auto(float* __restrict y, const float* __restrict x, float a, int n) -> void {',
+      '  for (int i = 0; i < n; ++i) y[i] += a * x[i];',
+      '}'
+    ].join('\n');
+
+    const pre = analyzePre(modernSrc, { fileName: 'modern.cpp' });
+    assert.equal(pre.loops.length, 0, 'pre-ast regex skips trailing-return auto functions');
+
+    const post = analyzePost(modernSrc, { fileName: 'modern.cpp' });
+    assert.ok(post.loops.length >= 1, 'Expected POST remark fallback to synthesize at least 1 loop');
+    assert.equal(post.loops[0].syntheticFromRemark, true);
+    assert.equal(post.loops[0].source.innerLoopLine, 2);
+    assert.equal(post.loops[0].postCompile.precise.vecCode, 'C5001');
+  });
+
+  it('loads .mouselens/overlay.json for Critical-Path gating and Python line badges', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mouselens-ov-'));
+    try {
+      const ovDir = path.join(tmpDir, '.mouselens');
+      fs.mkdirSync(ovDir, { recursive: true });
+      const ovFile = path.join(ovDir, 'overlay.json');
+      fs.writeFileSync(ovFile, JSON.stringify({
+        schemaVersion: '0.1',
+        source: 'mousetrap',
+        entries: [
+          { file: 'src/train.py', line: 42, pctTime: 61.2, critical: true, tag: 'GPU 61% · Dynamo graph break' },
+          { file: 'src/kernel.cpp', line: 10, pctTime: 0.4, critical: false }
+        ]
+      }), 'utf8');
+
+      assert.equal(findOverlayFile(tmpDir), ovFile);
+      const ov = loadOverlay(ovFile);
+      assert.equal(ov.entries.length, 2);
+
+      const pyPath = path.join(tmpDir, 'src', 'train.py');
+      const pyEntries = getOverlayEntriesForFile(ov, pyPath, tmpDir);
+      assert.equal(pyEntries.length, 1);
+      assert.match(formatOverlayBadge(pyEntries[0]), /🔥 CRIT 61\.2% · GPU 61% · Dynamo graph break/);
+
+      const cppPath = path.join(tmpDir, 'src', 'kernel.cpp');
+      const offCrit = matchOverlayForLine(ov, cppPath, 10, tmpDir);
+      assert.ok(offCrit);
+      assert.equal(offCrit.critical, false);
+      assert.match(formatOverlayBadge(offCrit), /⚪ OFF-CRIT 0\.4% · skip opt/);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('extracts line-level role phases (shared, index, copy, sync, compute, branch) for CUDA and CPU', () => {
+    const cudaSrc = fs.readFileSync(EXAMPLES_CUDA, 'utf8');
+    const cudaPre = analyzePre(cudaSrc, { fileName: 'kernels_cuda.cu' });
+    const bankConflict = cudaPre.loops.find(l => l.fnName === 'shared_bank_conflict');
+    const roles = bankConflict.phases.map(p => p.role);
+    assert.ok(roles.includes('shared'));
+    assert.ok(roles.includes('index'));
+    assert.ok(roles.includes('copy'));
+    assert.ok(roles.includes('sync'));
+    assert.ok(roles.includes('compute'));
+    const conflictLine = bankConflict.phases.find(p => p.role === 'compute');
+    assert.equal(conflictLine.warn, true);
+    assert.match(conflictLine.label, /32-way conflict/);
+
+    const divKernel = cudaPre.loops.find(l => l.fnName === 'warp_divergent_kernel');
+    const divBranch = divKernel.phases.find(p => p.role === 'branch');
+    assert.ok(divBranch);
+    assert.equal(divBranch.warn, true);
+
+    const cppSrc = fs.readFileSync(EXAMPLES_CPP, 'utf8');
+    const cppPre = analyzePre(cppSrc, { fileName: 'kernels.cpp' });
+    const strided = cppPre.loops.find(l => l.fnName === 'sum_strided');
+    assert.ok(strided.phases.some(p => p.role === 'load' && p.warn === true));
+  });
+
+  it('produces deterministic Fix Hints and preserves source-line ASM/PTX mappings', () => {
+    const gpuFixes = computeFixHints({
+      pre: { sharedCols: 32, bankConflictWay: 32 },
+      post: { bankConflictWay: 32, spillBytes: 16, bottleneck: { primary: 'bank-conflict' } },
+      targetKind: 'gpu'
+    });
+    assert.ok(gpuFixes.some(f => f.editKind === 'pad-shared' && f.toCols === 33));
+    assert.ok(gpuFixes.some(f => f.editKind === 'launch-bounds'));
+
+    const cpuFixes = computeFixHints({
+      pre: { layoutOrder: 'aos', strideElems: 8, restrict: false },
+      post: { vecReason: '1105', guardBranches: 2, bottleneck: { primary: 'gather-scatter', stackSpills: 0 } },
+      targetKind: 'cpu'
+    });
+    assert.ok(cpuFixes.some(f => f.command === 'mouselens.toggleProfile'));
+    assert.ok(cpuFixes.some(f => f.id === 'cpu-restrict'));
+    assert.ok(cpuFixes.some(f => f.id === 'cpu-aos-to-soa'));
+
+    // Verify real CUDA PTX .loc line mapping
+    const cudaSrc = fs.readFileSync(EXAMPLES_CUDA, 'utf8');
+    const cudaIr = analyzePost(cudaSrc, { fileName: 'kernels_cuda.cu' });
+    const k = cudaIr.loops.find(l => l.fnName === 'shared_bank_conflict');
+    const p = k.postCompile[cudaIr.profiles[0]];
+    assert.ok(Array.isArray(p.asmLines) && p.asmLines.length > 0);
+    assert.ok(p.asmLines.some(x => x.srcLine >= 41 && x.srcLine <= 49));
+  });
+
+  it('imports Nsight Compute (ncu CSV), Linux perf srcline, and mousetrap JSON into overlay format', () => {
+    const ncuCsv = [
+      '"ID","Kernel Name","Metric Name","Metric Value"',
+      '"0","shared_bank_conflict(const float*, float*)","gpu__time_duration.sum","800"',
+      '"0","shared_bank_conflict(const float*, float*)","dram__throughput.avg.pct_of_peak_sustained_elapsed","78.4"',
+      '"0","shared_bank_conflict(const float*, float*)","sm__throughput.avg.pct_of_peak_sustained_elapsed","22.1"',
+      '"1","vec_add_coalesced(const float*, const float*, float*, int)","gpu__time_duration.sum","20"'
+    ].join('\n');
+    const ncuOv = parseNcuCsv(ncuCsv, {
+      kernelLocations: { shared_bank_conflict: { file: 'kernels_cuda.cu', line: 41 } },
+      defaultFile: 'kernels_cuda.cu'
+    });
+    assert.equal(ncuOv.entries.length, 2);
+    const hot = ncuOv.entries.find(e => e.kernel === 'shared_bank_conflict');
+    assert.equal(hot.critical, true);
+    assert.ok(hot.pctTime > 90);
+    assert.match(hot.tag, /HBM 78%/);
+    const cold = ncuOv.entries.find(e => e.kernel === 'vec_add_coalesced');
+    assert.equal(cold.critical, false);
+
+    const perfTxt = [
+      '# Overhead  Source:Line  Symbol',
+      '  42.15%  kernels.cpp:88  [.] matmul_ikj',
+      '   0.40%  kernels.cpp:12  [.] helper_fn'
+    ].join('\n');
+    const perfOv = parsePerfReport(perfTxt);
+    assert.equal(perfOv.entries.length, 2);
+    assert.equal(perfOv.entries[0].critical, true);
+    assert.equal(perfOv.entries[0].line, 88);
+    assert.equal(perfOv.entries[1].critical, false);
+
+    const mtOv = parseMousetrapReport({
+      source: 'mousetrap',
+      hotspots: [{ file: 'train.py', line: 55, gpuPct: 64.5, bottleneck: 'Dynamo graph break' }]
+    });
+    assert.equal(mtOv.entries.length, 1);
+    assert.equal(mtOv.entries[0].critical, true);
+    assert.equal(mtOv.entries[0].tag, 'Dynamo graph break');
   });
 });
