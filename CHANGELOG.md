@@ -4,6 +4,18 @@ All notable changes to `mouselens` are documented here.
 Package versions (`package.json` & `packages/vscode/package.json`) follow Lockstep SemVer (`0.MINOR.PATCH` pre-1.0).
 `IR_SCHEMA_VERSION` (`packages/core/ir.mjs`) is bumped independently only when the IR schema contract changes.
 
+## [0.4.1] - 2026-12-16
+- **Linux/macOS Clang `-Rpass` Compatibility (`packages/core/index.mjs`)**:
+  - Removed `#line 1` virtual path injection in `prepareCompileInputs()` so Clang `-Rpass` never falls back to enclosing function declaration lines (avoiding duplicate synthetic loops), and normalized `!isHeader` `targetFile` to `[targetFile, tempSrc]` across all 4 adapters.
+- **VS Code Extension Fixes (`packages/vscode/src/extension.js`)**:
+  - Preserved `baselineSource` (`'git-head'` vs `'manual'`) across recompiles in `compileEditor()`.
+  - Extended `pad-shared` Quick Fix regex to support FP16/BF16/16-bit shared tiles (`half`, `__half`, `__nv_bfloat16`, `nv_bfloat16`, `uint16_t`, `int16_t`).
+- **Hover SVG Polish (`packages/viz/micro-svg.mjs`)**:
+  - Adjusted `avx-512` label font size (`7.4`) for comfortable left margin and added trailing ellipsis (`…`) when truncating long `Fix:` strings in Python/overlay runtime Hover SVGs.
+- **Docs & Cross-Platform CI**:
+  - Synced `README.md` architecture tree, test count, commands, and settings with `v0.4.x`.
+  - Added `.github/workflows/ci.yml` running `npm test` on `ubuntu-latest` (`clang`/`g++`) and `windows-latest` (MSVC) with Node 22.
+
 ## [0.4.0] - 2026-12-16
 - **Sprint 1 — Production Reliability & Header/Async Engine (`P0-1..6`, `P1-1`, `P1-2`)**:
   - **VS Code 0ms Dirty Tracking (`P0-1`)**: Unified `getEffectiveLoops` across decorations, Hover, Quick Fixes, and Micro-Scope so edits/line-shifts update immediately in 0ms and synthetic remark loops remain interactive.

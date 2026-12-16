@@ -22,13 +22,15 @@ mouselens/
 │   │   ├── compile-db.mjs  # compile_commands.json auto-discovery & flag inheritance
 │   │   ├── delta.mjs       # Before/After Baseline Snapshot delta & regression detector
 │   │   ├── fixes.mjs       # Deterministic mechanical fix-hint & Quick Fix generator
-│   │   ├── overlay.mjs     # .mouselens/overlay.json Critical-Path & Python loader
+│   │   ├── overlay.mjs     # .mouselens/overlay.json Critical-Path, ±20 drift re-anchoring & Python loader
 │   │   ├── importers.mjs   # Nsight Compute (ncu CSV), Linux perf, and mousetrap JSON importers
+│   │   ├── proc.mjs        # Sync & AbortSignal-cancellable async process runner
 │   │   └── adapters/
+│   │       ├── dwarf-asm.mjs # DWARF v4/v5 .file/.loc target filter & per-loop x86/NEON ASM analyzer
 │   │       ├── msvc.mjs    # Real MSVC cl.exe (/O2 /arch:AVX2 /Qvec-report:2 /FAs) + line-mapped ASM
-│   │       ├── clang.mjs   # Clang (-Rpass=loop-vectorize) adapter (x86 AVX2/512 & ARM NEON)
-│   │       ├── gcc.mjs     # GCC (-fopt-info-vec-all) adapter
-│   │       └── cuda.mjs    # Real CUDA nvcc (-cubin -Xptxas -v + -ptx -lineinfo) + .loc PTX map
+│   │       ├── clang.mjs   # Clang (-O2 -g1 -Rpass=loop-vectorize) adapter (x86 AVX2/512 & ARM NEON)
+│   │       ├── gcc.mjs     # GCC (-O3 -g1 -fopt-info-vec-all) adapter
+│   │       └── cuda.mjs    # Single-pass CUDA nvcc (-ptx -lineinfo) + ptxas -v + .loc/mangling matcher
 │   ├── viz/
 │   │   ├── micro-scope.js  # Shared 30fps Canvas renderer (CPU 1D/AoS/2D + GPU Warp/Bank + 3-axis baseline)
 │   │   └── micro-svg.mjs   # Zero-JS SMIL Animated SVG generator for VS Code Hover
@@ -45,7 +47,7 @@ mouselens/
 ## Quick Start
 
 ```bash
-# Run full test suite (18 tests: PRE AST, MSVC, CUDA nvcc, compile_commands, Clang/GCC, delta, overlay, VSIX)
+# Run full test suite (34 tests: PRE AST, MSVC, Clang/GCC, CUDA nvcc, compile_commands, headers, delta, overlay, VSIX)
 npm test
 
 # Inspect CPU or CUDA kernels from the CLI
@@ -69,15 +71,15 @@ npm run serve:cuda
 npm run package:vsix
 
 # Install into your local VS Code
-code --install-extension dist/mouselens-vscode-0.4.0.vsix
+code --install-extension dist/mouselens-vscode-0.4.1.vsix
 ```
 
 - **Shortcuts & Commands**:
   - `Ctrl+Alt+M` (`Cmd+Alt+M`) or ⚡ title button: **Compile & Observe Current File**
-  - 📌 title button: **Pin Current Snapshot as Baseline** (and **Clear Pinned Baseline**)
-  - `Ctrl+.` on highlighted bottleneck lines: **mouselens Quick Fix** (shared padding, `__launch_bounds__`, `/fp:fast`)
-  - Command Palette: **Toggle Line-Level Phase Badges** / **Toggle CPU Compiler Profile**
-- **Settings**: `mouselens.compiler` (`auto|msvc|clang|gcc`), `mouselens.compileCommandsPath`, `mouselens.defaultCpuProfile`, `mouselens.cudaArch`, `mouselens.msvcPath`, `mouselens.clangPath`, `mouselens.gccPath`, `mouselens.nvccPath`, `mouselens.autoCompileOnSave`, `mouselens.showPhaseBadges`.
+  - 📌 / Git-compare title buttons: **Pin Current Snapshot as Baseline**, **Pin Baseline from Git HEAD** (`mouselens.pinBaselineFromGitHead`), and **Clear Pinned Baseline**
+  - `Ctrl+.` on highlighted bottleneck lines: **mouselens Quick Fix** (FP32/FP16/BF16 shared padding, `__launch_bounds__`, `/fp:fast`)
+  - Command Palette: **Import Profiler Report** (`mouselens.importReport`), **Cycle Phase Badges Mode** (`mouselens.togglePhaseBadges`), **Toggle CPU Compiler Profile**
+- **Settings**: `mouselens.compiler` (`auto|msvc|clang|gcc`), `mouselens.compileCommandsPath`, `mouselens.defaultCpuProfile`, `mouselens.cudaArch`, `mouselens.msvcPath`, `mouselens.clangPath`, `mouselens.gccPath`, `mouselens.nvccPath`, `mouselens.autoCompileOnSave`, `mouselens.phaseBadgesMode` (`activeLoopOnly|all|warningsOnly|off`).
 
 ## Companion Ecosystem
 - **mousepeek**: Code structure exploration (CLI/MCP)
