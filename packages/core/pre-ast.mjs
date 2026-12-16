@@ -12,44 +12,177 @@
 import { hashSource, detectTargetKind } from './ir.mjs';
 
 function stripCommentsPreserveLines(src) {
-  let out = '';
+  const len = src.length;
+  const parts = [];
+  let segStart = 0;
   let i = 0;
   let inStr = null;
-  while (i < src.length) {
+  while (i < len) {
     const ch = src[i];
-    const next = src[i + 1];
     if (inStr) {
-      out += ch;
-      if (ch === '\\' && i + 1 < src.length) { out += src[++i]; }
-      else if (ch === inStr) inStr = null;
+      if (ch === '\\' && i + 1 < len) { i += 2; continue; }
+      if (ch === inStr) inStr = null;
       i++;
       continue;
     }
-    if (ch === '"' || ch === "'") { inStr = ch; out += ch; i++; continue; }
-    if (ch === '/' && next === '/') {
-      while (i < src.length && src[i] !== '\n') { out += ' '; i++; }
+    if (ch === '"' || ch === "'") { inStr = ch; i++; continue; }
+    if (ch === '/' && src[i + 1] === '/') {
+      if (i > segStart) parts.push(src.slice(segStart, i));
+      const cStart = i;
+      while (i < len && src[i] !== '\n') i++;
+      parts.push(' '.repeat(i - cStart));
+      segStart = i;
       continue;
     }
-    if (ch === '/' && next === '*') {
-      out += '  '; i += 2;
-      while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) {
-        out += src[i] === '\n' ? '\n' : ' ';
+    if (ch === '/' && src[i + 1] === '*') {
+      if (i > segStart) parts.push(src.slice(segStart, i));
+      i += 2;
+      let mask = '  ';
+      while (i < len && !(src[i] === '*' && src[i + 1] === '/')) {
+        mask += src[i] === '\n' ? '\n' : ' ';
         i++;
       }
-      if (i < src.length) { out += '  '; i += 2; }
+      if (i < len) { mask += '  '; i += 2; }
+      parts.push(mask);
+      segStart = i;
       continue;
     }
-    out += ch;
     i++;
   }
-  return out;
+  if (segStart < len) parts.push(src.slice(segStart));
+  return parts.length === 1 ? parts[0] : parts.join('');
+}
+
+/**
+ * Line-preserving preprocessor branch balancer for `#if`/`#ifdef`/`#ifndef` -> `#elif`/`#else` -> `#endif`.
+ * Keeps the first branch active and masks `{`/`}` characters inside `#elif`/`#else` branches
+ * whenever either the first branch or an alternate branch has an unbalanced brace delta
+ * (e.g. `#ifdef ARCH_A \n if (c1) { \n #else \n if (c2) { \n #endif`), preserving `\n` and offsets 1:1.
+ */
+function neutralizeAlternatePreprocessorBranches(cleanSrc) {
+  if (!cleanSrc.includes('#')) return cleanSrc;
+  const len = cleanSrc.length;
+  const stack = [];
+  const maskPositions = [];
+  let lineStart = 0;
+
+  while (lineStart < len) {
+    let lineEnd = cleanSrc.indexOf('\n', lineStart);
+    if (lineEnd === -1) lineEnd = len;
+
+    let p = lineStart;
+    while (p < lineEnd && (cleanSrc[p] === ' ' || cleanSrc[p] === '\t' || cleanSrc[p] === '\r')) p++;
+
+    if (p < lineEnd && cleanSrc[p] === '#') {
+      const dirText = cleanSrc.slice(p + 1, lineEnd).trimStart();
+      if (/^(?:ifdef|ifndef|if)\b/.test(dirText)) {
+        stack.push({
+          inAlternate: false,
+          firstDelta: 0,
+          altDelta: 0,
+          altBraceOffsets: []
+        });
+      } else if (/^(?:elif|else)\b/.test(dirText)) {
+        if (stack.length > 0) {
+          const top = stack[stack.length - 1];
+          if (top.inAlternate && top.altDelta !== 0) {
+            for (const off of top.altBraceOffsets) maskPositions.push(off);
+            top.altBraceOffsets = [];
+          }
+          top.inAlternate = true;
+          top.altDelta = 0;
+        }
+      } else if (/^endif\b/.test(dirText)) {
+        if (stack.length > 0) {
+          const top = stack.pop();
+          if (top.firstDelta !== 0 || top.altDelta !== 0) {
+            for (const off of top.altBraceOffsets) maskPositions.push(off);
+          }
+          if (stack.length > 0 && top.firstDelta !== 0) {
+            const parent = stack[stack.length - 1];
+            if (!parent.inAlternate) parent.firstDelta += top.firstDelta;
+            else parent.altDelta += top.firstDelta;
+          }
+        }
+      }
+      // Skip backslash-continued macro lines so `#define FOO { \` doesn't perturb brace counts
+      let curEnd = lineEnd;
+      while (curEnd > lineStart && cleanSrc[curEnd - 1] === '\\' && curEnd < len) {
+        const nextEnd = cleanSrc.indexOf('\n', curEnd + 1);
+        curEnd = nextEnd === -1 ? len : nextEnd;
+      }
+      lineStart = curEnd + 1;
+      continue;
+    }
+
+    if (stack.length > 0) {
+      let inStr = null;
+      let delta = 0;
+      const lineBraces = [];
+      for (let k = lineStart; k < lineEnd; k++) {
+        const ch = cleanSrc[k];
+        if (inStr) {
+          if (ch === '\\' && k + 1 < lineEnd) { k++; continue; }
+          if (ch === inStr) inStr = null;
+          continue;
+        }
+        if (ch === '"' || ch === "'") { inStr = ch; continue; }
+        if (ch === '{') { delta++; lineBraces.push(k); }
+        else if (ch === '}') { delta--; lineBraces.push(k); }
+      }
+      if (lineBraces.length > 0) {
+        const top = stack[stack.length - 1];
+        if (!top.inAlternate) {
+          top.firstDelta += delta;
+        } else {
+          top.altDelta += delta;
+          if (top.firstDelta !== 0) {
+            for (const off of lineBraces) maskPositions.push(off);
+          } else {
+            for (const off of lineBraces) top.altBraceOffsets.push(off);
+          }
+        }
+      }
+    }
+
+    lineStart = lineEnd + 1;
+  }
+
+  // Handle any unclosed `#if/#else` gracefully
+  while (stack.length > 0) {
+    const top = stack.pop();
+    if (top.firstDelta !== 0 || top.altDelta !== 0) {
+      for (const off of top.altBraceOffsets) maskPositions.push(off);
+    }
+  }
+
+  if (maskPositions.length === 0) return cleanSrc;
+  maskPositions.sort((a, b) => a - b);
+  const parts = [];
+  let prev = 0;
+  for (const off of maskPositions) {
+    if (off < prev) continue;
+    if (off > prev) parts.push(cleanSrc.slice(prev, off));
+    parts.push(' ');
+    prev = off + 1;
+  }
+  if (prev < len) parts.push(cleanSrc.slice(prev));
+  return parts.join('');
 }
 
 function findMatchingBrace(text, openPos) {
   let depth = 0;
+  let inStr = null;
   for (let i = openPos; i < text.length; i++) {
-    if (text[i] === '{') depth++;
-    else if (text[i] === '}') {
+    const ch = text[i];
+    if (inStr) {
+      if (ch === '\\' && i + 1 < text.length) { i++; continue; }
+      if (ch === inStr) inStr = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { inStr = ch; continue; }
+    if (ch === '{') depth++;
+    else if (ch === '}') {
       depth--;
       if (depth === 0) return i;
     }
@@ -59,9 +192,17 @@ function findMatchingBrace(text, openPos) {
 
 function findMatchingParen(text, openPos) {
   let depth = 0;
+  let inStr = null;
   for (let i = openPos; i < text.length; i++) {
-    if (text[i] === '(') depth++;
-    else if (text[i] === ')') {
+    const ch = text[i];
+    if (inStr) {
+      if (ch === '\\' && i + 1 < text.length) { i++; continue; }
+      if (ch === inStr) inStr = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { inStr = ch; continue; }
+    if (ch === '(') depth++;
+    else if (ch === ')') {
       depth--;
       if (depth === 0) return i;
     }
@@ -69,18 +210,29 @@ function findMatchingParen(text, openPos) {
   return text.length - 1;
 }
 
-function lineAt(text, pos) {
-  let line = 1;
-  for (let i = 0; i < pos && i < text.length; i++) {
-    if (text[i] === '\n') line++;
+function buildLineStarts(text) {
+  const starts = [0];
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) starts.push(i + 1);
   }
-  return line;
+  return starts;
+}
+
+function lineAt(lineStarts, pos) {
+  let lo = 0;
+  let hi = lineStarts.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (lineStarts[mid] <= pos) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo + 1;
 }
 
 const INTENTIONAL_PRAGMA_RE = /(?:\/\/\s*mouselens:\s*(?:intentional|keep-stride)\b|\/\*\s*mouselens:\s*(?:intentional|keep-stride)\s*\*\/)/i;
 
-function hasIntentionalPragma(rawSrc, startLine, endLine) {
-  const lines = String(rawSrc || '').split('\n');
+function hasIntentionalPragma(rawLinesOrSrc, startLine, endLine) {
+  const lines = Array.isArray(rawLinesOrSrc) ? rawLinesOrSrc : String(rawLinesOrSrc || '').split('\n');
   const from = Math.max(0, startLine - 2); // includes line immediately above loop/kernel header
   const to = Math.min(lines.length - 1, Math.max(startLine - 1, endLine - 1));
   for (let i = from; i <= to; i++) {
@@ -197,49 +349,114 @@ function findMatchingAngleBackward(text, closePos) {
 }
 
 /**
- * Strips trailing qualifiers (`const`, `noexcept(...)`, `override`, `final`, `-> Ret`)
- * immediately before a function body `{`, returning the index of the parameter list's `)`.
+ * Strips C++ constructor member-initializer lists (`: m1(a), m2{0}`) and trailing qualifiers
+ * (`const`, `noexcept(...)`, `override`, `final`, `-> Ret`) immediately before a function body `{`,
+ * returning `{ paramClose, hasCtorInit }` (or `paramClose: -1` if `{` is not a function body).
  */
 function locateParamCloseBeforeBrace(text, openBrace) {
   let p = openBrace - 1;
   while (p >= 0 && /\s/.test(text[p])) p--;
-  if (p < 0) return -1;
+  if (p < 0) return { paramClose: -1, hasCtorInit: false };
 
-  // Find candidate boundary back to `;`, `{`, `}` to avoid scanning whole file
+  // Find candidate boundary back to `;` or previous block `{`/`}` (skipping small `;`-free `{0}` brace-initializers only)
   let bound = p;
-  while (bound > 0 && text[bound] !== ';' && text[bound] !== '{' && text[bound] !== '}') {
+  let pDepth = 0;
+  const minBound = Math.max(0, openBrace - 2048);
+  while (bound > minBound) {
+    const ch = text[bound];
+    if (ch === '}') {
+      // Only step across `{...}` if it is a `;`-free brace-initializer like `member{0}`
+      let scan = bound - 1;
+      let d = 1;
+      let hasSemi = false;
+      while (scan >= minBound && d > 0) {
+        if (text[scan] === '}') d++;
+        else if (text[scan] === '{') d--;
+        else if (text[scan] === ';') { hasSemi = true; break; }
+        scan--;
+      }
+      if (d === 0 && !hasSemi) {
+        bound = scan;
+        continue;
+      }
+      break;
+    }
+    if (ch === '{') break;
+    if (ch === ')') pDepth++;
+    else if (ch === '(') {
+      if (pDepth > 0) pDepth--;
+    } else if (ch === ';' && pDepth === 0) {
+      break;
+    }
     bound--;
   }
   const seg = text.slice(bound, openBrace);
+  let hasCtorInit = false;
 
-  // Strip trailing return type `-> ...` if present outside parens
-  let depthParen = 0;
-  let depthAngle = 0;
-  let arrowPos = -1;
-  for (let i = seg.length - 1; i >= 1; i--) {
-    const ch = seg[i];
-    if (ch === ')') depthParen++;
-    else if (ch === '(') depthParen = Math.max(0, depthParen - 1);
-    else if (ch === '>' && seg[i - 1] !== '-') depthAngle++;
-    else if (ch === '<') depthAngle = Math.max(0, depthAngle - 1);
-    else if (depthParen === 0 && depthAngle === 0 && ch === '>' && seg[i - 1] === '-') {
-      arrowPos = bound + i - 1;
-      break;
+  // Strip C++ constructor member-initializer list (`Foo(int a) : m1(a), m2{0} {`)
+  // Scan backward outside parens/braces/angles for a single `:` (not `::`) preceded by `)` or `noexcept`
+  {
+    let dParen = 0, dBrace = 0, dAngle = 0;
+    let ctorColon = -1;
+    for (let i = seg.length - 1; i >= 0; i--) {
+      const ch = seg[i];
+      if (ch === ')') dParen++;
+      else if (ch === '(') dParen = Math.max(0, dParen - 1);
+      else if (ch === '}') dBrace++;
+      else if (ch === '{') dBrace = Math.max(0, dBrace - 1);
+      else if (ch === '>' && seg[i - 1] !== '-') dAngle++;
+      else if (ch === '<') dAngle = Math.max(0, dAngle - 1);
+      else if (ch === ':' && dParen === 0 && dBrace === 0 && dAngle === 0) {
+        if (seg[i - 1] === ':' || seg[i + 1] === ':') {
+          if (seg[i - 1] === ':') i--;
+          continue;
+        }
+        // Verify single `:` is preceded by `)` or trailing `noexcept` (excludes `class Foo : public Bar {`)
+        let prevIdx = bound + i - 1;
+        while (prevIdx >= 0 && /\s/.test(text[prevIdx])) prevIdx--;
+        if (prevIdx >= 0 && (text[prevIdx] === ')' || /\bnoexcept$/.test(text.slice(Math.max(0, prevIdx - 10), prevIdx + 1)))) {
+          ctorColon = bound + i;
+          break;
+        }
+      }
+    }
+    if (ctorColon !== -1) {
+      hasCtorInit = true;
+      p = ctorColon - 1;
+      while (p >= 0 && /\s/.test(text[p])) p--;
     }
   }
-  if (arrowPos !== -1) {
-    p = arrowPos - 1;
-    while (p >= 0 && /\s/.test(text[p])) p--;
+
+  // Strip trailing return type `-> ...` if present outside parens
+  if (!hasCtorInit) {
+    let depthParen = 0;
+    let depthAngle = 0;
+    let arrowPos = -1;
+    for (let i = seg.length - 1; i >= 1; i--) {
+      const ch = seg[i];
+      if (ch === ')') depthParen++;
+      else if (ch === '(') depthParen = Math.max(0, depthParen - 1);
+      else if (ch === '>' && seg[i - 1] !== '-') depthAngle++;
+      else if (ch === '<') depthAngle = Math.max(0, depthAngle - 1);
+      else if (depthParen === 0 && depthAngle === 0 && ch === '>' && seg[i - 1] === '-') {
+        arrowPos = bound + i - 1;
+        break;
+      }
+    }
+    if (arrowPos !== -1) {
+      p = arrowPos - 1;
+      while (p >= 0 && /\s/.test(text[p])) p--;
+    }
   }
 
   // Walk backward over trailing qualifiers (`const`, `noexcept`, `noexcept(...)`, `override`, `final`, `volatile`, `mutable`)
   for (let iter = 0; iter < 6; iter++) {
     while (p >= 0 && /\s/.test(text[p])) p--;
-    if (p < 0) return -1;
+    if (p < 0) return { paramClose: -1, hasCtorInit };
     if (text[p] === ')') {
       // Check if this `)` belongs to `noexcept(...)` or `__launch_bounds__(...)`
       const open = findMatchingParenBackward(text, p);
-      if (open < 0) return -1;
+      if (open < 0) return { paramClose: -1, hasCtorInit };
       const beforeParen = text.slice(Math.max(0, open - 24), open).trimEnd();
       if (/\b(?:noexcept|requires|__attribute__|__launch_bounds__)$/.test(beforeParen)) {
         p = open - 1;
@@ -247,7 +464,7 @@ function locateParamCloseBeforeBrace(text, openBrace) {
         while (p >= 0 && /[A-Za-z0-9_]/.test(text[p])) p--;
         continue;
       }
-      return p;
+      return { paramClose: p, hasCtorInit };
     }
     const wordEnd = p + 1;
     while (p >= 0 && /[A-Za-z0-9_]/.test(text[p])) p--;
@@ -255,18 +472,19 @@ function locateParamCloseBeforeBrace(text, openBrace) {
     if (/^(?:const|noexcept|override|final|volatile|mutable)$/.test(word)) {
       continue;
     }
-    return -1;
+    return { paramClose: -1, hasCtorInit };
   }
-  return -1;
+  return { paramClose: -1, hasCtorInit };
 }
 
 /**
  * Brace-balanced C++/CUDA function header scanner supporting arbitrary qualified/templated
  * return types (`at::Tensor`, `ggml_tensor*`, `absl::StatusOr<std::vector<float>>`,
  * `typename Traits::Out`), export macros (`TORCH_API`, `C10_HOST_DEVICE`, `__host__`,
- * `__device__`, `__global__`), multi-line `template <...>`, and nested namespace/class methods.
+ * `__device__`, `__global__`), constructors with member initializers, `operator()`,
+ * multi-line `template <...>`, and nested namespace/class methods.
  */
-function scanBraceBalancedFunctions(cleanSrc, rawSrc, { cudaOnly = false } = {}) {
+function scanBraceBalancedFunctions(cleanSrc, rawSrc, lineStarts, { cudaOnly = false } = {}) {
   const fns = [];
   const len = cleanSrc.length;
   let i = 0;
@@ -288,10 +506,9 @@ function scanBraceBalancedFunctions(cleanSrc, rawSrc, { cudaOnly = false } = {})
     }
 
     const openBrace = i;
-    const closeBrace = findMatchingBrace(cleanSrc, openBrace);
-    const paramClose = locateParamCloseBeforeBrace(cleanSrc, openBrace);
+    // Check param close BEFORE `findMatchingBrace` so `namespace`/`class`/`struct`/`extern "C"` never trigger full-file scans!
+    const { paramClose, hasCtorInit } = locateParamCloseBeforeBrace(cleanSrc, openBrace);
     if (paramClose < 0) {
-      // Container block (`namespace {`, `class Foo {`, `struct Bar {`, `extern "C" {`): step inside!
       i = openBrace + 1;
       continue;
     }
@@ -302,23 +519,48 @@ function scanBraceBalancedFunctions(cleanSrc, rawSrc, { cudaOnly = false } = {})
       continue;
     }
 
-    // Read function name (supporting `ns::Class::method` and template specialization `fn<T>`)
+    // Read function name (supporting `ns::Class::method`, `operator()`, and template specialization `fn<T>`)
     let nameEnd = paramOpen - 1;
     while (nameEnd >= 0 && /\s/.test(cleanSrc[nameEnd])) nameEnd--;
-    if (nameEnd >= 0 && cleanSrc[nameEnd] === '>') {
-      const angOpen = findMatchingAngleBackward(cleanSrc, nameEnd);
-      if (angOpen > 0) {
-        nameEnd = angOpen - 1;
-        while (nameEnd >= 0 && /\s/.test(cleanSrc[nameEnd])) nameEnd--;
+
+    let rawName = '';
+    let nameStart = nameEnd;
+    let isOperatorCall = false;
+
+    // Recognize `operator()` / `ClassName::operator()`
+    if (nameEnd >= 0 && cleanSrc[nameEnd] === ')') {
+      const opParen = findMatchingParenBackward(cleanSrc, nameEnd);
+      if (opParen > 0 && cleanSrc.slice(opParen + 1, nameEnd).trim() === '') {
+        let opEnd = opParen - 1;
+        while (opEnd >= 0 && /\s/.test(cleanSrc[opEnd])) opEnd--;
+        let opStart = opEnd;
+        while (opStart >= 0 && /[A-Za-z0-9_:]/.test(cleanSrc[opStart])) opStart--;
+        opStart++;
+        const opToken = cleanSrc.slice(opStart, opEnd + 1);
+        if (opToken === 'operator' || opToken.endsWith('::operator')) {
+          rawName = `${opToken}()`;
+          nameStart = opStart;
+          isOperatorCall = true;
+        }
       }
     }
-    let nameStart = nameEnd;
-    while (nameStart >= 0 && /[A-Za-z0-9_:]/.test(cleanSrc[nameStart])) nameStart--;
-    nameStart++;
-    const rawName = cleanSrc.slice(nameStart, nameEnd + 1);
-    const shortName = rawName.includes('::') ? rawName.split('::').pop() : rawName;
 
-    if (!rawName || !/^[A-Za-z_]/.test(shortName) || CONTROL_KEYWORDS.has(shortName)) {
+    if (!isOperatorCall) {
+      if (nameEnd >= 0 && cleanSrc[nameEnd] === '>') {
+        const angOpen = findMatchingAngleBackward(cleanSrc, nameEnd);
+        if (angOpen > 0) {
+          nameEnd = angOpen - 1;
+          while (nameEnd >= 0 && /\s/.test(cleanSrc[nameEnd])) nameEnd--;
+        }
+      }
+      nameStart = nameEnd;
+      while (nameStart >= 0 && /[A-Za-z0-9_:]/.test(cleanSrc[nameStart])) nameStart--;
+      nameStart++;
+      rawName = cleanSrc.slice(nameStart, nameEnd + 1);
+    }
+
+    const shortName = rawName.includes('::') ? rawName.split('::').pop() : rawName;
+    if (!rawName || (!isOperatorCall && (!/^[A-Za-z_]/.test(shortName) || CONTROL_KEYWORDS.has(shortName)))) {
       i = openBrace + 1;
       continue;
     }
@@ -343,8 +585,13 @@ function scanBraceBalancedFunctions(cleanSrc, rawSrc, { cudaOnly = false } = {})
     const headerPrefix = cleanSrc.slice(declStart, nameStart).trim();
     const fullHeader = cleanSrc.slice(declStart, openBrace).trim();
 
-    // Must have a return type token before `rawName` (filters out bare macro calls like `DEF_FN(foo) {` and constructors)
-    if (!headerPrefix || /=$/.test(headerPrefix) || /\b(?:return|else)\b$/.test(headerPrefix)) {
+    // Detect out-of-line constructor (`Foo::Foo(...) {`) or member-initializer constructor (`Foo(...) : m(1) {`)
+    const nameParts = rawName.split('::');
+    const isOutOfLineCtor = nameParts.length >= 2 && nameParts[nameParts.length - 1] === nameParts[nameParts.length - 2];
+    const isConstructor = hasCtorInit || isOutOfLineCtor;
+
+    // Must have a return type token before `rawName` (unless verified constructor; filters bare macro calls like `DEF_FN(foo) {`)
+    if ((!headerPrefix && !isConstructor) || /=$/.test(headerPrefix) || /\b(?:return|else)\b$/.test(headerPrefix)) {
       i = openBrace + 1;
       continue;
     }
@@ -359,6 +606,8 @@ function scanBraceBalancedFunctions(cleanSrc, rawSrc, { cudaOnly = false } = {})
     const isGlobal = /\b__global__\b/.test(headerPrefix);
     const isDevice = !isGlobal && /\b(?:__device__|C10_HOST_DEVICE|GGML_CUDA_DEVICE)\b/.test(headerPrefix);
 
+    const closeBrace = findMatchingBrace(cleanSrc, openBrace);
+
     if (cudaOnly && !isGlobal && !isDevice) {
       // Skip regular host functions inside .cu files when scanning GPU kernels/device fns
       i = closeBrace + 1;
@@ -366,8 +615,8 @@ function scanBraceBalancedFunctions(cleanSrc, rawSrc, { cudaOnly = false } = {})
     }
 
     const params = cleanSrc.slice(paramOpen + 1, paramClose);
-    const fnStartLine = lineAt(cleanSrc, declStart);
-    const fnEndLine = lineAt(cleanSrc, closeBrace);
+    const fnStartLine = lineAt(lineStarts, declStart);
+    const fnEndLine = lineAt(lineStarts, closeBrace);
     const elemBytes = inferElemBytes(params);
     const ptrCount = (params.match(/\*/g) || []).length;
     const restrictCount = (params.match(/(?:__restrict__\b|__restrict\b|restrict\b)/g) || []).length;
@@ -394,11 +643,11 @@ function scanBraceBalancedFunctions(cleanSrc, rawSrc, { cudaOnly = false } = {})
   return fns;
 }
 
-function extractFunctions(cleanSrc, rawSrc) {
-  return scanBraceBalancedFunctions(cleanSrc, rawSrc, { cudaOnly: false });
+function extractFunctions(cleanSrc, rawSrc, lineStarts) {
+  return scanBraceBalancedFunctions(cleanSrc, rawSrc, lineStarts, { cudaOnly: false });
 }
 
-function extractLoopsInRange(cleanSrc, rawSrc, rangeStart, rangeEnd, fnMeta, structSizes) {
+function extractLoopsInRange(cleanSrc, rawSrc, rawLines, lineStarts, rangeStart, rangeEnd, fnMeta, structSizes) {
   const loops = [];
   const loopRe = /\b(for|while)\s*\(/g;
   loopRe.lastIndex = rangeStart;
@@ -422,8 +671,8 @@ function extractLoopsInRange(cleanSrc, rawSrc, rangeStart, rangeEnd, fnMeta, str
       bodyEnd = semi !== -1 ? semi : rangeEnd - 1;
     }
 
-    const startLine = lineAt(cleanSrc, m.index);
-    const endLine = lineAt(cleanSrc, bodyEnd);
+    const startLine = lineAt(lineStarts, m.index);
+    const endLine = lineAt(lineStarts, bodyEnd);
     const loopClean = cleanSrc.slice(m.index, bodyEnd + 1);
     const loopRaw = rawSrc.slice(m.index, bodyEnd + 1);
 
@@ -452,7 +701,7 @@ function extractLoopsInRange(cleanSrc, rawSrc, rangeStart, rangeEnd, fnMeta, str
       const iv = nf[1].match(/(?:int|size_t|unsigned)?\s*([A-Za-z_]\w*)\s*=/);
       if (iv) activeVar = iv[1];
       const absInnerPos = parenClose + 1 + nf.index;
-      innerStartLine = lineAt(cleanSrc, absInnerPos);
+      innerStartLine = lineAt(lineStarts, absInnerPos);
       activeBody = cleanSrc.slice(absInnerPos, bodyEnd + 1);
     }
     const dims = nestDepth >= 2 ? 2 : 1;
@@ -550,7 +799,7 @@ function extractLoopsInRange(cleanSrc, rawSrc, rangeStart, rangeEnd, fnMeta, str
     const exprPreview = stmtLines.slice(-1)[0] || header;
     const loopIndex = loops.length;
     const id = `${fnMeta.name}#L${innerStartLine}`;
-    const intentionalContract = hasIntentionalPragma(rawSrc, startLine, endLine);
+    const intentionalContract = hasIntentionalPragma(rawLines, startLine, endLine);
     const hasInPlaceDependence = dims >= 2 && Boolean(output && inputs.includes(output));
     const phases = extractCpuLoopPhases(loopClean, startLine, innerStartLine, { layoutOrder, strideElems, intentionalContract });
 
@@ -774,11 +1023,13 @@ function hasSuspectFp64InCuda(snippetClean, params, elemBytes) {
 
 export function parseCudaPreCompile(srcText, fileName = 'kernels.cu') {
   const raw = String(srcText || '').replace(/\r\n/g, '\n');
-  const clean = stripCommentsPreserveLines(raw);
+  const rawLines = raw.split('\n');
+  const clean = neutralizeAlternatePreprocessorBranches(stripCommentsPreserveLines(raw));
+  const lineStarts = buildLineStarts(clean);
   const functions = [];
   const loops = [];
 
-  const cudaFns = scanBraceBalancedFunctions(clean, raw, { cudaOnly: true });
+  const cudaFns = scanBraceBalancedFunctions(clean, raw, lineStarts, { cudaOnly: true });
 
   for (const fn of cudaFns) {
     const name = fn.name;
@@ -824,7 +1075,7 @@ export function parseCudaPreCompile(srcText, fileName = 'kernels.cu') {
     const hasShared = Boolean(shDecl2d || isDynamicShared);
     const effectiveStride = hasShared ? 1 : strideElems;
     const sourceHash = hashSource(snippetRaw);
-    const intentionalContract = hasIntentionalPragma(raw, startLine, endLine);
+    const intentionalContract = hasIntentionalPragma(rawLines, startLine, endLine);
     const hasSuspectFp64Literal = hasSuspectFp64InCuda(snippetClean, params, elemBytes);
 
     let sharedPadSafe = null;
@@ -912,13 +1163,15 @@ export function parsePreCompile(srcText, fileName = 'kernels.cpp') {
     return parseCudaPreCompile(srcText, fileName);
   }
   const raw = String(srcText || '').replace(/\r\n/g, '\n');
-  const clean = stripCommentsPreserveLines(raw);
+  const rawLines = raw.split('\n');
+  const clean = neutralizeAlternatePreprocessorBranches(stripCommentsPreserveLines(raw));
+  const lineStarts = buildLineStarts(clean);
   const structSizes = extractStructSizes(clean);
-  const fns = extractFunctions(clean, raw);
+  const fns = extractFunctions(clean, raw, lineStarts);
   const loops = [];
 
   for (const fn of fns) {
-    const fnLoops = extractLoopsInRange(clean, raw, fn.openBrace + 1, fn.closeBrace, fn, structSizes);
+    const fnLoops = extractLoopsInRange(clean, raw, rawLines, lineStarts, fn.openBrace + 1, fn.closeBrace, fn, structSizes);
     loops.push(...fnLoops);
   }
 

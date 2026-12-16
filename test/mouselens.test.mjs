@@ -31,6 +31,7 @@ import {
   matchClangLoopPost,
   parseGccOptInfo,
   matchGccLoopPost,
+  matchesTargetFile,
   parseDwarfAsm,
   parsePtxEntries,
   resolveKernelKey,
@@ -1780,5 +1781,191 @@ describe('mouselens v0.5.0 · Large-Codebase & Production Kernel Readiness Suite
     const smallRes = filterLoopsForDisplay(smallPre.loops, { mode: 'smart', maxBadges: 14, cursorLine: 1 });
     assert.equal(smallRes.visibleLoops.length, smallPre.loops.length);
     assert.equal(smallRes.hiddenCount, 0);
+  });
+});
+
+describe('mouselens v0.5.1 · Real-World llama.cpp (ggml) & CMake Hardening Suite', () => {
+  it('neutralizes #ifdef/#elif/#else split braces without truncating file and parses constructors & operator()', () => {
+    const splitBraceCpp = [
+      'void fn_before(float* __restrict a, int n, int mode) {',
+      '#ifdef USE_FAST_PATH',
+      '  if (mode > 0) {',
+      '#elif defined(USE_ALT_PATH)',
+      '  if (mode > 1) {',
+      '#else',
+      '  if (mode >= 0) {',
+      '#endif',
+      '    for (int i = 0; i < n; ++i) a[i] *= 2.0f;',
+      '  }',
+      '}',
+      'void fn_after(const float* __restrict x, float* __restrict y, int n) {',
+      '  for (int i = 0; i < n; ++i) y[i] = x[i] + 1.0f;',
+      '}',
+      'struct KernelFunctor {',
+      '  int scale;',
+      '  KernelFunctor(float* __restrict a, int n) : scale(2) {',
+      '    for (int i = 0; i < n; ++i) a[i] += (float)scale;',
+      '  }',
+      '  void operator()(const float* __restrict src, float* __restrict dst, int n) const {',
+      '    for (int i = 0; i < n; ++i) dst[i] = src[i] * 3.0f;',
+      '  }',
+      '};'
+    ].join('\n');
+
+    const pre = analyzePre(splitBraceCpp, { fileName: 'ggml_split.cpp' });
+    const names = pre.loops.map(l => l.fnName);
+    assert.ok(names.includes('fn_before'), `Expected fn_before, got ${names.join(', ')}`);
+    assert.ok(names.includes('fn_after'), `Split #ifdef brace must NOT truncate fn_after; got ${names.join(', ')}`);
+    assert.ok(names.includes('KernelFunctor'), `Expected constructor KernelFunctor, got ${names.join(', ')}`);
+    assert.ok(names.includes('operator()'), `Expected operator(), got ${names.join(', ')}`);
+  });
+
+  it('parses a 12,000-line / 200-function C++ file inside namespace in < 150ms', () => {
+    const lines = ['namespace ggml_ops {'];
+    const padBlock = Array.from({ length: 57 }, (_, j) => `  // comment line ${j} padding realistic ggml file length`).join('\n');
+    for (let k = 0; k < 200; k++) {
+      lines.push(padBlock);
+      lines.push(`void ggml_op_${k}(const float* __restrict a, const float* __restrict b, float* __restrict c, int n) {`);
+      lines.push(`  for (int i = 0; i < n; ++i) c[i] = a[i] + b[i];`);
+      lines.push('}');
+    }
+    lines.push('} // namespace ggml_ops');
+    const bigSrc = lines.join('\n');
+    const lineCount = bigSrc.split('\n').length;
+    assert.ok(lineCount >= 11500, `Expected ~12,000 lines, got ${lineCount}`);
+
+    const t0 = performance.now();
+    const pre = analyzePre(bigSrc, { fileName: 'ops_12k.cpp' });
+    const elapsedMs = performance.now() - t0;
+
+    assert.equal(pre.loops.length, 200, `Expected 200 loops, got ${pre.loops.length}`);
+    assert.ok(elapsedMs < 150, `Expected < 150ms for ${lineCount}-line file, took ${elapsedMs.toFixed(1)}ms`);
+  });
+
+  it('achieves header .hpp cache hits (stripping shadow_inc) and invalidates parent .cpp cache when #include header changes', async () => {
+    if (!hasMsvc() && !hasClang() && !hasGcc()) return;
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mouselens-hdr-cache-'));
+    try {
+      const incDir = path.join(tmpDir, 'include');
+      const srcDir = path.join(tmpDir, 'src');
+      const buildDir = path.join(tmpDir, 'build');
+      fs.mkdirSync(incDir, { recursive: true });
+      fs.mkdirSync(srcDir, { recursive: true });
+      fs.mkdirSync(buildDir, { recursive: true });
+
+      const hppPath = path.join(incDir, 'math_ops.hpp');
+      const hppSrcV1 = [
+        '#pragma once',
+        '#define OPS_MUL 2.0f',
+        'inline void scale_hdr(const float* __restrict in, float* __restrict out, int n) {',
+        '  for (int i = 0; i < n; ++i) out[i] = in[i] * OPS_MUL;',
+        '}'
+      ].join('\n');
+      fs.writeFileSync(hppPath, hppSrcV1, 'utf8');
+
+      const cppPath = path.join(srcDir, 'driver.cpp');
+      const cppSrc = [
+        '#include "math_ops.hpp"',
+        'void run_driver(const float* __restrict a, float* __restrict b, int n) {',
+        '  scale_hdr(a, b, n);',
+        '  for (int i = 0; i < n; ++i) b[i] += a[i] * OPS_MUL;',
+        '}'
+      ].join('\n');
+      fs.writeFileSync(cppPath, cppSrc, 'utf8');
+
+      const compilerCmd = hasMsvc()
+        ? `cl.exe /O2 /I"${incDir}" /c "${cppPath}"`
+        : `${hasClang() ? 'clang++' : 'g++'} -O2 -I"${incDir}" -c "${cppPath}"`;
+      fs.writeFileSync(path.join(buildDir, 'compile_commands.json'), JSON.stringify([
+        { directory: buildDir, file: cppPath, command: compilerCmd }
+      ]), 'utf8');
+
+      // 1. Repeat .hpp analysis must hit .mouselens/cache (no ephemeral shadow_inc path churn)
+      const h1 = await analyzePostAsync(hppSrcV1, { fileName: 'math_ops.hpp', sourcePath: hppPath, workspaceRoot: tmpDir, profiles: ['precise'] });
+      assert.equal(h1.cacheHit, false);
+      const h2 = await analyzePostAsync(hppSrcV1, { fileName: 'math_ops.hpp', sourcePath: hppPath, workspaceRoot: tmpDir, profiles: ['precise'] });
+      assert.equal(h2.cacheHit, true, 'Repeat unchanged .hpp header compile must hit .mouselens/cache');
+
+      // 2. Parent .cpp hits cache when math_ops.hpp is unchanged, and invalidates when math_ops.hpp changes on disk
+      const c1 = await analyzePostAsync(cppSrc, { fileName: 'driver.cpp', sourcePath: cppPath, workspaceRoot: tmpDir, profiles: ['precise'] });
+      assert.equal(c1.cacheHit, false);
+      const c2 = await analyzePostAsync(cppSrc, { fileName: 'driver.cpp', sourcePath: cppPath, workspaceRoot: tmpDir, profiles: ['precise'] });
+      assert.equal(c2.cacheHit, true);
+
+      fs.writeFileSync(hppPath, hppSrcV1.replace('2.0f', '4.0f'), 'utf8');
+      const c3 = await analyzePostAsync(cppSrc, { fileName: 'driver.cpp', sourcePath: cppPath, workspaceRoot: tmpDir, profiles: ['precise'] });
+      assert.equal(c3.cacheHit, false, 'Modifying #include "math_ops.hpp" on disk must invalidate parent .cpp cache');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('normalizes relative .. segments in matchesTargetFile and parses ARM64 32-bit hex words in objdump disassembly', () => {
+    assert.equal(matchesTargetFile('/proj/build/../include/math_ops.hpp', '/proj/include/math_ops.hpp'), true);
+    assert.equal(matchesTargetFile('C:\\proj\\build\\..\\include\\math_ops.hpp', 'C:\\proj\\include\\math_ops.hpp'), true);
+    assert.equal(matchesTargetFile('/proj/build/../other/math_ops.hpp', '/proj/include/math_ops.hpp'), false);
+
+    const arm64Objdump = [
+      '0000000000000000 <_Z10neon_scalePfPKfi>:',
+      '/proj/build/../include/math_ops.hpp:18',
+      '  10:\ta9bf7bfd \tstp\tx29, x30, [sp, #-16]!',
+      '  14:\t3dc00020 \tldr\tq0, [x1]',
+      '  18:\t4ea0d400 \tfmla\tv0.4s, v0.4s, v1.4s',
+      '  1c:\t3d800000 \tstr\tq0, [x0]'
+    ].join('\n');
+    const parsed = parseObjdumpDisassembly(arm64Objdump, '/proj/include/math_ops.hpp');
+    assert.equal(parsed.instructions.length, 4, 'Expected all 4 ARM64 instructions to match normalized path');
+    assert.match(parsed.instructions[2].text, /^fmla\b/);
+  });
+
+  it('aggregates multi-caller .cuh __device__ PTX (catching secondary-caller fp64-trap), preserves asmLines past #64, and decodes nested Itanium templates', () => {
+    assert.equal(formatTemplateSpecLabel('_Z11gemm_kernelI3TagILi16EELi64EEvT_', 'gemm_kernel'), '<Tag<16>, 64>');
+    assert.equal(formatTemplateSpecLabel('_Z8copy_vecIPKfLi32EEvT_', 'copy_vec'), '<const fp32*, 32>');
+
+    const cuhSrc = [
+      '#pragma once',
+      '__device__ __forceinline__ float helper_act(const __half* __restrict__ x, int i) {',
+      '  float v = __half2float(x[i]);',
+      '  return v * 0.5 + 1.0;',
+      '}'
+    ].join('\n');
+    const pre = analyzePre(cuhSrc, { fileName: 'act.cuh' });
+    const devLoop = pre.loops[0];
+
+    // Caller 1 has 70 prelude PTX instructions in caller1.cu BEFORE inlining act.cuh (tests unsliced asmLines > 64)
+    const preludeInsns = Array.from({ length: 70 }, (_, idx) => `  add.f32 %f${idx % 8}, %f1, %f2;`).join('\n');
+    const multiCallerPtx = [
+      '.file 1 "caller1.cu"',
+      '.file 2 "act.cuh"',
+      '.visible .entry _Z7caller1PK6__halfi(.param .u64 p0) {',
+      '  .loc 1 10 1',
+      preludeInsns,
+      '  .loc 2 3 1',
+      '  ld.global.u16 %rs1, [%rd1];',
+      '  fma.rn.f32 %f1, %f2, %f3, %f4;',
+      '}',
+      '.visible .entry _Z7caller2PK6__halfi(.param .u64 p0) {',
+      '  .loc 2 4 1',
+      '  fma.rn.f64 %fd1, %fd2, %fd3, %fd4;',
+      '}'
+    ].join('\n');
+
+    const ptxBlocks = parsePtxEntries(multiCallerPtx, 'act.cuh');
+    const ptxasMap = new Map([
+      ['_Z7caller1PK6__halfi', { registers: 64, spillStores: 0, spillLoads: 0, smemBytes: 0 }],
+      ['_Z7caller2PK6__halfi', { registers: 32, spillStores: 0, spillLoads: 0, smemBytes: 0 }]
+    ]);
+
+    const post = matchCudaKernelPost(devLoop, { ptxBlocks, ptxasMap, arch: 'sm_86', compiler: 'nvcc sm_86' });
+    assert.equal(post.status, 'observed');
+    assert.equal(post.fp64Ops, 1, 'Must catch fp64-trap emitted in secondary caller2 even though caller1 had higher registers');
+    assert.deepEqual(post.fp64Lines, [4]);
+    assert.equal(post.bottleneck.primary, 'fp64-trap');
+    assert.equal(post.specSummary.total, 2);
+    // Also verify caller1 alone still preserves act.cuh asmLines past PTX instruction #64
+    const ptxBlocksCaller1Only = parsePtxEntries(multiCallerPtx.split('.visible .entry _Z7caller2')[0], 'act.cuh');
+    const postCaller1 = matchCudaKernelPost(devLoop, { ptxBlocks: ptxBlocksCaller1Only, ptxasMap, arch: 'sm_86', compiler: 'nvcc sm_86' });
+    assert.ok(postCaller1.asmLines.length >= 2, `Expected act.cuh asmLines after 70 prelude insns, got ${postCaller1.asmLines.length}`);
+    assert.ok(postCaller1.asmLines.every(a => a.srcLine >= 2 && a.srcLine <= 5));
   });
 });

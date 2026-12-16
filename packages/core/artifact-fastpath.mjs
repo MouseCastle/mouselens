@@ -112,8 +112,8 @@ export function parseObjdumpDisassembly(text, targetFile = null) {
       continue;
     }
 
-    // Instruction line: `  1a: 48 89 e5  mov %rsp,%rbp` or `  1a: vmovups (%rdi),%ymm0`
-    const insnM = raw.match(/^\s*[0-9a-fA-F]+:\s+(?:(?:[0-9a-fA-F]{2}\s+)+|\s*)(.+)$/);
+    // Instruction line: x86 byte-spaced hex (`48 89 e5  mov %rsp,%rbp`), ARM64 32-bit word (`a9bf7bfd  stp ...`), or bare mnemonic
+    const insnM = raw.match(/^\s*[0-9a-fA-F]+:\s+(?:(?:[0-9a-fA-F]{8}\s+)|(?:[0-9a-fA-F]{2}\s+)+)?(.+)$/);
     if (!insnM) continue;
     const body = insnM[1].trim();
     if (!body) continue;

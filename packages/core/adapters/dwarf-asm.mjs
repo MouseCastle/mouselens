@@ -8,7 +8,9 @@
 import path from 'node:path';
 
 function normFile(p) {
-  return String(p || '').replace(/\\/g, '/').toLowerCase();
+  const s = String(p || '').replace(/\\/g, '/');
+  if (!s) return '';
+  return path.posix.normalize(s).toLowerCase();
 }
 
 export function matchesTargetFile(candidatePath, targetFile) {

@@ -74,7 +74,7 @@ export {
   formatTemplateSpecLabel,
   matchCudaKernelPost
 } from './adapters/cuda.mjs';
-export { parseDwarfFileTable, parseDwarfAsm, analyzeLoopDwarfAsm } from './adapters/dwarf-asm.mjs';
+export { matchesTargetFile, parseDwarfFileTable, parseDwarfAsm, analyzeLoopDwarfAsm } from './adapters/dwarf-asm.mjs';
 export {
   parseCuobjdumpResourceUsage,
   parseObjdumpDisassembly,
@@ -382,9 +382,96 @@ function resolveCacheDir(cacheDir, workspaceRoot) {
   return null;
 }
 
-function buildCacheKey({ adapter, flags, sourceCode, arch = '' }) {
+function stripShadowIncludeFlags(flags = [], shadowIncludeDirs = []) {
+  if (!shadowIncludeDirs || shadowIncludeDirs.length === 0) return flags || [];
+  const shadowSet = new Set(shadowIncludeDirs.map(d => path.resolve(d).toLowerCase()));
+  const out = [];
+  for (let i = 0; i < flags.length; i++) {
+    const f = String(flags[i] || '');
+    if ((f === '-I' || f === '-iquote' || f === '-isystem') && i + 1 < flags.length) {
+      if (shadowSet.has(path.resolve(flags[i + 1]).toLowerCase())) {
+        i++;
+        continue;
+      }
+    }
+    if (f.startsWith('/I') && shadowSet.has(path.resolve(f.slice(2)).toLowerCase())) continue;
+    if (f.startsWith('-I') && f.length > 2 && shadowSet.has(path.resolve(f.slice(2)).toLowerCase())) continue;
+    out.push(f);
+  }
+  return out;
+}
+
+function fingerprintFileFast(filePath) {
+  try {
+    const st = fs.statSync(filePath);
+    if (!st.isFile()) return null;
+    if (st.size <= 262144) {
+      const contentHash = crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex').slice(0, 16);
+      return `${st.size}:${contentHash}`;
+    }
+    return `${st.size}:${Math.trunc(st.mtimeMs)}`;
+  } catch {
+    return null;
+  }
+}
+
+function computeLocalDepsFingerprint({ sourceCode = '', sourceDir = null, compileCtx = null } = {}) {
+  const searchDirs = [];
+  if (sourceDir) searchDirs.push(sourceDir);
+  if (compileCtx?.includeDirs) {
+    for (const d of compileCtx.includeDirs) {
+      if (d && !searchDirs.includes(d)) searchDirs.push(d);
+    }
+  }
+  const parts = [];
+  if (compileCtx?.hostTuFile) {
+    const fp = fingerprintFileFast(compileCtx.hostTuFile);
+    if (fp) parts.push(`host:${path.basename(compileCtx.hostTuFile)}:${fp}`);
+  }
+  if (searchDirs.length > 0 && sourceCode) {
+    const incRe = /^\s*#\s*include\s+"([^"]+)"/gm;
+    let m;
+    let count = 0;
+    const seen = new Set();
+    while ((m = incRe.exec(sourceCode)) !== null && count < 16) {
+      const rel = m[1];
+      if (seen.has(rel)) continue;
+      seen.add(rel);
+      for (const dir of searchDirs) {
+        const cand = path.resolve(dir, rel);
+        const fp = fingerprintFileFast(cand);
+        if (fp) {
+          parts.push(`inc:${rel}:${fp}`);
+          count++;
+          break;
+        }
+      }
+    }
+  }
+  return parts.join('|');
+}
+
+function buildCacheKey({
+  adapter,
+  flags,
+  shadowIncludeDirs = [],
+  resolvedProfiles = null,
+  preferLiveRemarks = false,
+  sourceCode,
+  sourceDir = null,
+  compileCtx = null,
+  arch = ''
+}) {
+  const cleanFlags = stripShadowIncludeFlags(flags, shadowIncludeDirs);
+  const profileSig = resolvedProfiles
+    ? Object.entries(resolvedProfiles)
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .map(([k, v]) => `${k}=${(Array.isArray(v) ? v : []).join(',')}`)
+      .join(';')
+    : '';
+  const depsSig = computeLocalDepsFingerprint({ sourceCode, sourceDir, compileCtx });
   const h = crypto.createHash('sha256');
-  h.update(`${IR_SCHEMA_VERSION}|${adapter}|${arch}|${(flags || []).join(' ')}|${sourceCode}`);
+  h.update(`${IR_SCHEMA_VERSION}|${adapter}|${arch}|${preferLiveRemarks ? 'live' : 'fast'}|${profileSig}|${cleanFlags.join(' ')}|${depsSig}|${sourceCode}`);
   return h.digest('hex').slice(0, 32);
 }
 
@@ -468,7 +555,16 @@ export function analyzePost(srcText, {
     if (pre.targetKind === 'gpu') {
       const resolvedArch = compileCtx?.cudaArch || cudaArch;
       const extraFlags = buildAdapterBaseFlags('nvcc', { ...prep, compileCtx });
-      const cacheKey = buildCacheKey({ adapter: 'cuda', flags: extraFlags, sourceCode: pre.sourceCode, arch: resolvedArch });
+      const cacheKey = buildCacheKey({
+        adapter: 'cuda',
+        flags: extraFlags,
+        shadowIncludeDirs: prep.shadowIncludeDirs,
+        preferLiveRemarks,
+        sourceCode: pre.sourceCode,
+        sourceDir: prep.sourceDir,
+        compileCtx,
+        arch: resolvedArch
+      });
       if (!forceRecompile) {
         const cached = readDiskCache(resolvedCacheDir, cacheKey);
         if (cached) return cached;
@@ -522,7 +618,16 @@ export function analyzePost(srcText, {
         : profiles);
     const baseFlags = buildAdapterBaseFlags(adapter, { ...prep, compileCtx });
     const profileNames = Object.keys(resolvedProfiles);
-    const cacheKey = buildCacheKey({ adapter, flags: [...baseFlags, ...profileNames], sourceCode: pre.sourceCode });
+    const cacheKey = buildCacheKey({
+      adapter,
+      flags: baseFlags,
+      shadowIncludeDirs: prep.shadowIncludeDirs,
+      resolvedProfiles,
+      preferLiveRemarks,
+      sourceCode: pre.sourceCode,
+      sourceDir: prep.sourceDir,
+      compileCtx
+    });
     if (!forceRecompile) {
       const cached = readDiskCache(resolvedCacheDir, cacheKey);
       if (cached) return cached;
@@ -637,7 +742,16 @@ export async function analyzePostAsync(srcText, {
     if (pre.targetKind === 'gpu') {
       const resolvedArch = compileCtx?.cudaArch || cudaArch;
       const extraFlags = buildAdapterBaseFlags('nvcc', { ...prep, compileCtx });
-      const cacheKey = buildCacheKey({ adapter: 'cuda', flags: extraFlags, sourceCode: pre.sourceCode, arch: resolvedArch });
+      const cacheKey = buildCacheKey({
+        adapter: 'cuda',
+        flags: extraFlags,
+        shadowIncludeDirs: prep.shadowIncludeDirs,
+        preferLiveRemarks,
+        sourceCode: pre.sourceCode,
+        sourceDir: prep.sourceDir,
+        compileCtx,
+        arch: resolvedArch
+      });
       if (!forceRecompile) {
         const cached = readDiskCache(resolvedCacheDir, cacheKey);
         if (cached) return cached;
@@ -695,7 +809,16 @@ export async function analyzePostAsync(srcText, {
     const baseFlags = buildAdapterBaseFlags(adapter, { ...prep, compileCtx });
     const profileEntries = Object.entries(resolvedProfiles);
     const profileNames = profileEntries.map(([k]) => k);
-    const cacheKey = buildCacheKey({ adapter, flags: [...baseFlags, ...profileNames], sourceCode: pre.sourceCode });
+    const cacheKey = buildCacheKey({
+      adapter,
+      flags: baseFlags,
+      shadowIncludeDirs: prep.shadowIncludeDirs,
+      resolvedProfiles,
+      preferLiveRemarks,
+      sourceCode: pre.sourceCode,
+      sourceDir: prep.sourceDir,
+      compileCtx
+    });
     if (!forceRecompile) {
       const cached = readDiskCache(resolvedCacheDir, cacheKey);
       if (cached) return cached;

@@ -338,12 +338,17 @@ async function activate(context) {
       ? core.getOverlayEntriesForFile(overlay, editor.document.fileName, wsRoot, docText)
       : [];
     const deltaById = new Map();
-    for (const lp of allLoops) {
+    const filterCandidates = allLoops.map(lp => {
       const stTmp = resolveLoopState(entry, lp);
       if (stTmp.delta) deltaById.set(lp.id, stTmp.delta);
-    }
+      if (stTmp.post && !stTmp.dirty && !lp.postCompile) {
+        const pKey = stTmp.targetKind === 'gpu' ? (stTmp.post.arch || getConfig().cudaArch || 'sm_86') : activeProfile;
+        return { ...lp, postCompile: { [pKey]: stTmp.post } };
+      }
+      return lp;
+    });
     const densityCfg = getConfig().lensDensity || 'smart';
-    const { visibleLoops: loopsToRender, hiddenCount, totalCount } = core.filterLoopsForDisplay(allLoops, {
+    const { visibleLoops: loopsToRender, hiddenCount, totalCount } = core.filterLoopsForDisplay(filterCandidates, {
       mode: densityCfg,
       maxBadges: 14,
       cursorLine,

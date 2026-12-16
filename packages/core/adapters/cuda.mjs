@@ -224,7 +224,7 @@ export function parsePtxEntries(ptxText, targetFile = null) {
       condBranches,
       ptxStrideElems,
       ptxAsm: ptxLines.slice(0, 30),
-      asmLines: (asmLines.length > 0 ? asmLines : ptxLines.map(text => ({ srcLine: null, text }))).slice(0, 64)
+      asmLines: (asmLines.length > 0 ? asmLines : ptxLines.map(text => ({ srcLine: null, text }))).slice(0, 2000)
     });
   }
   return blocks;
@@ -265,7 +265,7 @@ export function resolveKernelKey(name, [fnStart, fnEnd] = [0, 0], ptxBlocks = ne
 
 /**
  * Decodes Itanium C++ template arguments (`I...E`) into concise human-readable labels
- * such as `<fp16, 128, 64>` or `<bf16, 128>` with zero external dependencies.
+ * such as `<fp16, 128, 64>`, `<Tag<16>, 64>`, or `<const fp32*, 128>` with zero external dependencies.
  */
 export function formatTemplateSpecLabel(mangledName = '', baseName = '') {
   const s = String(mangledName || '');
@@ -295,36 +295,109 @@ export function formatTemplateSpecLabel(mangledName = '', baseName = '') {
     __nv_bfloat16: 'bf16', nv_bfloat16: 'bf16', __nv_bfloat162: 'bf16x2'
   };
 
-  const args = [];
-  let p = start;
-  while (p < s.length && s[p] !== 'E' && args.length < 8) {
-    if (s[p] === 'L') {
-      // Literal template arg: `Li128E`, `Lj64E`, `Lb0E`, `Lb1E`, `Lin1E`
-      const endE = s.indexOf('E', p + 2);
-      if (endE === -1) break;
-      const tCode = s[p + 1];
-      let val = s.slice(p + 2, endE);
-      if (tCode === 'b') args.push(val === '0' ? 'false' : 'true');
-      else args.push(val.startsWith('n') ? `-${val.slice(1)}` : val);
-      p = endE + 1;
-      continue;
+  function decodeTemplateList(pos, depth) {
+    const args = [];
+    let p = pos;
+    while (p < s.length && s[p] !== 'E' && args.length < 8) {
+      const res = decodeOneArg(p, depth);
+      if (!res || res.next <= p) {
+        p++;
+        continue;
+      }
+      if (res.text) args.push(res.text);
+      p = res.next;
     }
+    if (p < s.length && s[p] === 'E') p++;
+    return { args, next: p };
+  }
+
+  function decodeOneArg(pos, depth) {
+    if (pos >= s.length || depth > 6) return null;
+    let p = pos;
+
+    // Consume pointer/reference/cv qualifiers (`P`, `R`, `O`, `K`, `V`, `r`)
+    let isConst = false;
+    let suffix = '';
+    while (p < s.length) {
+      if (s[p] === 'P') { suffix = '*' + suffix; p++; }
+      else if (s[p] === 'R') { suffix = '&' + suffix; p++; }
+      else if (s[p] === 'O') { suffix = '&&' + suffix; p++; }
+      else if (s[p] === 'K') { isConst = true; p++; }
+      else if (s[p] === 'V' || s[p] === 'r') { p++; }
+      else break;
+    }
+
+    const wrapQual = base => `${isConst ? 'const ' : ''}${base}${suffix}`;
+
+    if (p >= s.length) return { text: '', next: p };
+
+    // Literal template argument: `Li128E`, `Lj64E`, `Lb0E`, `Lb1E`, `Lin1E`
+    if (s[p] === 'L') {
+      const endE = s.indexOf('E', p + 2);
+      if (endE === -1) return { text: '', next: s.length };
+      const tCode = s[p + 1];
+      const val = s.slice(p + 2, endE);
+      const rendered = tCode === 'b'
+        ? (val === '0' ? 'false' : 'true')
+        : (val.startsWith('n') ? `-${val.slice(1)}` : val);
+      return { text: rendered, next: endE + 1 };
+    }
+
+    // Nested qualified name `N...E` (e.g. `N3ns13TagILi16EEE`)
+    if (s[p] === 'N') {
+      p++;
+      const segs = [];
+      while (p < s.length && s[p] !== 'E') {
+        if (/\d/.test(s[p])) {
+          let numEnd = p;
+          while (numEnd < s.length && /\d/.test(s[numEnd])) numEnd++;
+          const nLen = parseInt(s.slice(p, numEnd), 10);
+          const ident = s.slice(numEnd, numEnd + nLen);
+          let seg = ALIAS[ident] || ident;
+          p = numEnd + nLen;
+          if (p < s.length && s[p] === 'I') {
+            const sub = decodeTemplateList(p + 1, depth + 1);
+            if (sub.args.length > 0) seg += `<${sub.args.join(', ')}>`;
+            p = sub.next;
+          }
+          segs.push(seg);
+        } else if (s[p] === 'I') {
+          const sub = decodeTemplateList(p + 1, depth + 1);
+          if (segs.length > 0 && sub.args.length > 0) segs[segs.length - 1] += `<${sub.args.join(', ')}>`;
+          p = sub.next;
+        } else {
+          p++;
+        }
+      }
+      if (p < s.length && s[p] === 'E') p++;
+      return { text: wrapQual(segs.join('::')), next: p };
+    }
+
+    // Length-prefixed identifier (`3Tag`, `6__half`, optionally followed by nested `I...E`)
     if (/\d/.test(s[p])) {
       let numEnd = p;
       while (numEnd < s.length && /\d/.test(s[numEnd])) numEnd++;
       const nLen = parseInt(s.slice(p, numEnd), 10);
       const ident = s.slice(numEnd, numEnd + nLen);
-      args.push(ALIAS[ident] || ident);
+      let base = ALIAS[ident] || ident;
       p = numEnd + nLen;
-      continue;
+      if (p < s.length && s[p] === 'I') {
+        const sub = decodeTemplateList(p + 1, depth + 1);
+        if (sub.args.length > 0) base += `<${sub.args.join(', ')}>`;
+        p = sub.next;
+      }
+      return { text: wrapQual(base), next: p };
     }
+
+    // Builtin scalar type
     if (BUILTIN[s[p]]) {
-      args.push(BUILTIN[s[p]]);
-      p++;
-      continue;
+      return { text: wrapQual(BUILTIN[s[p]]), next: p + 1 };
     }
-    p++;
+
+    return { text: '', next: p + 1 };
   }
+
+  const { args } = decodeTemplateList(start, 0);
   return args.length > 0 ? `<${args.join(', ')}>` : s.slice(Math.max(0, start - 1), start + 18);
 }
 
@@ -511,7 +584,62 @@ export function matchCudaKernelPost(kernelEntry, buildResult) {
     return Math.min(100, Math.round((Math.min(smSpec.maxWarpsPerSm, maxWarpsByRegs, maxWarpsBySmem) / smSpec.maxWarpsPerSm) * 100));
   };
 
-  // Evaluate every matched specialization (worst-first: spillBytes DESC, occupancyPct ASC, registers DESC)
+  const collectBlockDiagnostics = block => {
+    const out = {
+      localSpillOps: 0,
+      fp64Ops: 0,
+      narrowGlobalLoads: 0,
+      vecGlobalLoads: 0,
+      asyncCopyOps: 0,
+      tensorCoreOps: 0,
+      dp4aOps: 0,
+      spillLines: [],
+      fp64Lines: [],
+      scopedAsmLines: []
+    };
+    if (!block) return out;
+    if (block.lineDiagnostics && block.lineDiagnostics.size > 0 && fnStart > 0 && fnEnd >= fnStart) {
+      let anyInRange = false;
+      for (const [ln, d] of block.lineDiagnostics.entries()) {
+        if (ln < fnStart || ln > fnEnd) continue;
+        anyInRange = true;
+        out.localSpillOps += d.localSpillOps;
+        out.fp64Ops += d.fp64Ops;
+        out.narrowGlobalLoads += d.narrowGlobalLoads;
+        out.vecGlobalLoads += d.vecGlobalLoads;
+        out.asyncCopyOps += d.asyncCopyOps;
+        out.tensorCoreOps += d.tensorCoreOps;
+        out.dp4aOps += d.dp4aOps;
+        if (d.localSpillOps > 0) out.spillLines.push(ln);
+        if (d.fp64Ops > 0) out.fp64Lines.push(ln);
+      }
+      if (!anyInRange && cudaRole === 'global') {
+        out.localSpillOps = block.localSpillOps || 0;
+        out.fp64Ops = block.fp64Ops || 0;
+        out.narrowGlobalLoads = block.narrowGlobalLoads || 0;
+        out.vecGlobalLoads = block.vecGlobalLoads || 0;
+        out.asyncCopyOps = block.asyncCopyOps || 0;
+        out.tensorCoreOps = block.tensorCoreOps || 0;
+        out.dp4aOps = block.dp4aOps || 0;
+      }
+      const inRangeAsm = (block.asmLines || []).filter(a => a.srcLine >= fnStart && a.srcLine <= fnEnd);
+      out.scopedAsmLines = cudaRole === 'device'
+        ? inRangeAsm
+        : (inRangeAsm.length > 0 ? inRangeAsm : (block.asmLines || []));
+    } else {
+      out.localSpillOps = block.localSpillOps || 0;
+      out.fp64Ops = block.fp64Ops || 0;
+      out.narrowGlobalLoads = block.narrowGlobalLoads || 0;
+      out.vecGlobalLoads = block.vecGlobalLoads || 0;
+      out.asyncCopyOps = block.asyncCopyOps || 0;
+      out.tensorCoreOps = block.tensorCoreOps || 0;
+      out.dp4aOps = block.dp4aOps || 0;
+      out.scopedAsmLines = block.asmLines || [];
+    }
+    return out;
+  };
+
+  // Evaluate every matched specialization (worst-first: spillBytes DESC, fp64-trap DESC, occupancyPct ASC, registers DESC)
   const allSpecs = specKeys.map(k => {
     const ptxas = buildResult.ptxasMap.get(k) || { registers: 0, spillStores: 0, spillLoads: 0, smemBytes: 0, barriers: 0 };
     const ptx = buildResult.ptxBlocks.get(k) || null;
@@ -519,10 +647,14 @@ export function matchCudaKernelPost(kernelEntry, buildResult) {
       ? ptxas.spillBytes
       : ((ptxas.spillStores || 0) + (ptxas.spillLoads || 0));
     const occupancyPct = computeOcc(ptxas.registers, ptxas.smemBytes);
+    const diag = collectBlockDiagnostics(ptx);
+    const hasFp64Trap = elemBytes < 8 && diag.fp64Ops > 0;
     const label = cudaRole === 'device'
       ? `in ${formatTemplateSpecLabel(k)}`
       : formatTemplateSpecLabel(k, name);
-    const primary = spillBytes > 0 ? 'reg-spill' : (bankConflictWay > 1 ? 'bank-conflict' : 'mem-bw');
+    const primary = spillBytes > 0
+      ? 'reg-spill'
+      : (hasFp64Trap ? 'fp64-trap' : (bankConflictWay > 1 ? 'bank-conflict' : 'mem-bw'));
     return {
       mangledName: k,
       label,
@@ -531,6 +663,8 @@ export function matchCudaKernelPost(kernelEntry, buildResult) {
       smemBytes: ptxas.smemBytes,
       barriers: ptxas.barriers,
       occupancyPct,
+      hasFp64Trap,
+      diag,
       primary,
       ptx
     };
@@ -538,6 +672,7 @@ export function matchCudaKernelPost(kernelEntry, buildResult) {
 
   allSpecs.sort((a, b) =>
     (b.spillBytes - a.spillBytes)
+    || ((b.hasFp64Trap ? 1 : 0) - (a.hasFp64Trap ? 1 : 0))
     || (a.occupancyPct - b.occupancyPct)
     || (b.registers - a.registers)
   );
@@ -550,11 +685,13 @@ export function matchCudaKernelPost(kernelEntry, buildResult) {
     smemBytes: 0,
     barriers: 0,
     occupancyPct: computeOcc(0, 0),
+    hasFp64Trap: false,
+    diag: collectBlockDiagnostics(null),
     ptx: null
   };
   const ptx = worst.ptx || allSpecs.find(s => s.ptx)?.ptx || null;
 
-  // Aggregate per-.loc diagnostics within `[fnStart, fnEnd]` across matched PTX blocks
+  // Aggregate per-.loc diagnostics within `[fnStart, fnEnd]` across ALL matched specializations / callers
   let localSpillOps = 0;
   let fp64Ops = 0;
   let narrowGlobalLoads = 0;
@@ -566,43 +703,22 @@ export function matchCudaKernelPost(kernelEntry, buildResult) {
   const fp64LinesSet = new Set();
   let scopedAsmLines = [];
 
-  if (ptx && ptx.lineDiagnostics && ptx.lineDiagnostics.size > 0 && fnStart > 0 && fnEnd >= fnStart) {
-    let anyInRange = false;
-    for (const [ln, d] of ptx.lineDiagnostics.entries()) {
-      if (ln < fnStart || ln > fnEnd) continue;
-      anyInRange = true;
-      localSpillOps += d.localSpillOps;
-      fp64Ops += d.fp64Ops;
-      narrowGlobalLoads += d.narrowGlobalLoads;
-      vecGlobalLoads += d.vecGlobalLoads;
-      asyncCopyOps += d.asyncCopyOps;
-      tensorCoreOps += d.tensorCoreOps;
-      dp4aOps += d.dp4aOps;
-      if (d.localSpillOps > 0) spillLinesSet.add(ln);
-      if (d.fp64Ops > 0) fp64LinesSet.add(ln);
+  for (const sp of allSpecs) {
+    const d = sp.diag;
+    localSpillOps = Math.max(localSpillOps, d.localSpillOps);
+    fp64Ops = Math.max(fp64Ops, d.fp64Ops);
+    narrowGlobalLoads = Math.max(narrowGlobalLoads, d.narrowGlobalLoads);
+    vecGlobalLoads = Math.max(vecGlobalLoads, d.vecGlobalLoads);
+    asyncCopyOps = Math.max(asyncCopyOps, d.asyncCopyOps);
+    tensorCoreOps = Math.max(tensorCoreOps, d.tensorCoreOps);
+    dp4aOps = Math.max(dp4aOps, d.dp4aOps);
+    for (const ln of d.spillLines) spillLinesSet.add(ln);
+    for (const ln of d.fp64Lines) fp64LinesSet.add(ln);
+    if (scopedAsmLines.length === 0 && d.scopedAsmLines.length > 0) {
+      scopedAsmLines = d.scopedAsmLines;
     }
-    if (!anyInRange && cudaRole === 'global') {
-      localSpillOps = ptx.localSpillOps || 0;
-      fp64Ops = ptx.fp64Ops || 0;
-      narrowGlobalLoads = ptx.narrowGlobalLoads || 0;
-      vecGlobalLoads = ptx.vecGlobalLoads || 0;
-      asyncCopyOps = ptx.asyncCopyOps || 0;
-      tensorCoreOps = ptx.tensorCoreOps || 0;
-      dp4aOps = ptx.dp4aOps || 0;
-    }
-    scopedAsmLines = cudaRole === 'device'
-      ? (ptx.asmLines || []).filter(a => a.srcLine >= fnStart && a.srcLine <= fnEnd)
-      : (ptx.asmLines || []);
-  } else if (ptx) {
-    localSpillOps = ptx.localSpillOps || 0;
-    fp64Ops = ptx.fp64Ops || 0;
-    narrowGlobalLoads = ptx.narrowGlobalLoads || 0;
-    vecGlobalLoads = ptx.vecGlobalLoads || 0;
-    asyncCopyOps = ptx.asyncCopyOps || 0;
-    tensorCoreOps = ptx.tensorCoreOps || 0;
-    dp4aOps = ptx.dp4aOps || 0;
-    scopedAsmLines = ptx.asmLines || [];
   }
+  scopedAsmLines = scopedAsmLines.slice(0, 64);
 
   const obsStride = isSharedTile ? 1 : Math.max(pre.strideElems || 1, ptx ? ptx.ptxStrideElems : 1);
   const sectorUtil = computeMemUtil(obsStride, elemBytes, 128);
@@ -635,7 +751,9 @@ export function matchCudaKernelPost(kernelEntry, buildResult) {
     spillBytes: s.spillBytes,
     smemBytes: s.smemBytes,
     occupancyPct: s.occupancyPct,
-    primary: s.spillBytes > 0 ? 'reg-spill' : primary
+    primary: s.spillBytes > 0
+      ? 'reg-spill'
+      : (s.hasFp64Trap ? 'fp64-trap' : (primary === 'reg-spill' || primary === 'fp64-trap' ? 'mem-bw' : primary))
   }));
 
   const specSummary = allSpecs.length > 0
