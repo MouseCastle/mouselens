@@ -184,14 +184,21 @@ function parseProcLoopsByLine(procText) {
     const localGuards = lookback.filter(l => /\b(?:ja|jae)\b/.test(l)).length;
 
     let j = i + 1;
+    let loopSrcLine = curSrcLine;
+    const loopAsmLines = [];
     for (; j < lines.length; j++) {
       const lRaw = lines[j];
       const sm = lRaw.match(/^;\s*(\d+)\s*:/);
-      if (sm) { srcLinesCovered.add(parseInt(sm[1], 10)); continue; }
+      if (sm) {
+        loopSrcLine = parseInt(sm[1], 10);
+        srcLinesCovered.add(loopSrcLine);
+        continue;
+      }
       const t = lRaw.trim();
       if (!t || t.startsWith(';')) continue;
       if (/^\$[A-Z]{2}\d+@/.test(t) && !t.startsWith(label)) break;
       loopBody.push(t);
+      loopAsmLines.push({ srcLine: loopSrcLine, text: t });
       if (new RegExp(`\\b(?:jl|jne|jb|jge|jg)\\b.*\\${label}\\b`).test(t)) {
         j++;
         break;
@@ -278,6 +285,7 @@ function parseProcLoopsByLine(procText) {
       guardBranches: localGuards || (asmLoops.length === 0 ? totalProcGuardBranches : 0),
       hasHorizontalMerge: epilogueLines.length > 0,
       hotLoopAsm: loopBody.slice(0, 28),
+      asmLines: loopAsmLines.slice(0, 28),
       epilogueAsm: epilogueLines
     });
     i = j - 1;
@@ -408,6 +416,7 @@ export function matchLoopPost(loopEntry, buildResult) {
       hasHorizontalMerge: false,
       hotLabel: 'unmatched',
       hotLoopAsm: [],
+      asmLines: [],
       epilogueAsm: [],
       bottleneck: classifyCpuBottleneck({ loopEntry, best: null, cacheUtil })
     };
@@ -438,6 +447,7 @@ export function matchLoopPost(loopEntry, buildResult) {
     hasHorizontalMerge: best.hasHorizontalMerge,
     hotLabel: best.hotLabel,
     hotLoopAsm: best.hotLoopAsm,
+    asmLines: best.asmLines || [],
     epilogueAsm: best.epilogueAsm,
     bottleneck: classifyCpuBottleneck({ loopEntry, best, cacheUtil })
   };

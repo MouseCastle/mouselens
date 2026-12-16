@@ -83,10 +83,21 @@ function parsePtxEntries(ptxText) {
   while ((em = entryRe.exec(ptxText)) !== null) {
     const kName = em[1];
     const body = em[0];
-    const ptxLines = body
-      .split(/\r?\n/)
-      .map(l => l.trim())
-      .filter(l => l && !l.startsWith('.loc') && !l.startsWith('//'));
+    const ptxLines = [];
+    const asmLines = [];
+    let curSrcLine = null;
+    for (const rawL of body.split(/\r?\n/)) {
+      const l = rawL.trim();
+      if (!l || l.startsWith('//')) continue;
+      const locM = l.match(/^\.loc\s+\d+\s+(\d+)\s+\d+/);
+      if (locM) {
+        curSrcLine = parseInt(locM[1], 10);
+        continue;
+      }
+      if (l.startsWith('.loc')) continue;
+      ptxLines.push(l);
+      asmLines.push({ srcLine: curSrcLine, text: l });
+    }
     const ldGlobal = (body.match(/\bld\.global\b/g) || []).length;
     const stGlobal = (body.match(/\bst\.global\b/g) || []).length;
     const ldShared = (body.match(/\bld\.shared\b/g) || []).length;
@@ -106,13 +117,14 @@ function parsePtxEntries(ptxText) {
       addMulOps,
       condBranches,
       ptxStrideElems,
-      ptxAsm: ptxLines.slice(0, 30)
+      ptxAsm: ptxLines.slice(0, 30),
+      asmLines: asmLines.slice(0, 48)
     });
   }
   return blocks;
 }
 
-export function compileWithCuda(srcFile, workDir, arch = 'sm_86', { nvccPath = '', msvcPath = '' } = {}) {
+export function compileWithCuda(srcFile, workDir, arch = 'sm_86', { nvccPath = '', msvcPath = '', extraFlags = [] } = {}) {
   const nvccBin = resolveNvccBin(nvccPath);
   if (!nvccBin) {
     throw new Error('CUDA nvcc not found. Install CUDA Toolkit or set "mouselens.nvccPath" in VS Code settings.');
@@ -135,7 +147,7 @@ export function compileWithCuda(srcFile, workDir, arch = 'sm_86', { nvccPath = '
 
   const cubinRes = spawnSync(
     nvccBin,
-    [...hostArgs, '-cubin', `-arch=${arch}`, '-Xptxas', '-v', '-o', cubinPath, srcFile],
+    [...hostArgs, '-cubin', `-arch=${arch}`, '-Xptxas', '-v', ...extraFlags, '-o', cubinPath, srcFile],
     { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
   );
   if (cubinRes.error || cubinRes.status !== 0) {
@@ -145,7 +157,7 @@ export function compileWithCuda(srcFile, workDir, arch = 'sm_86', { nvccPath = '
 
   const ptxRes = spawnSync(
     nvccBin,
-    [...hostArgs, '-ptx', `-arch=${arch}`, '-lineinfo', '-o', ptxPath, srcFile],
+    [...hostArgs, '-ptx', `-arch=${arch}`, '-lineinfo', ...extraFlags, '-o', ptxPath, srcFile],
     { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
   );
   if (ptxRes.error || ptxRes.status !== 0) {
@@ -214,6 +226,7 @@ export function matchCudaKernelPost(kernelEntry, buildResult) {
     spillBytes,
     occupancyPct,
     hotLoopAsm: ptx ? ptx.ptxAsm : [],
+    asmLines: ptx ? (ptx.asmLines || []) : [],
     epilogueAsm: [],
     ptxAsm: ptx ? ptx.ptxAsm : [],
     bottleneck: {

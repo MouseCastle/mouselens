@@ -278,6 +278,7 @@ function extractLoopsInRange(cleanSrc, rawSrc, rangeStart, rangeEnd, fnMeta, str
     const exprPreview = stmtLines.slice(-1)[0] || header;
     const loopIndex = loops.length;
     const id = `${fnMeta.name}#L${innerStartLine}`;
+    const phases = extractCpuLoopPhases(loopClean, startLine, innerStartLine, { layoutOrder, strideElems });
 
     loops.push({
       id,
@@ -292,6 +293,7 @@ function extractLoopsInRange(cleanSrc, rawSrc, rangeStart, rangeEnd, fnMeta, str
         innerLoopLine: innerStartLine,
         snippet: loopRaw.trim()
       },
+      phases,
       preCompile: {
         shape,
         dims,
@@ -316,6 +318,150 @@ function extractLoopsInRange(cleanSrc, rawSrc, rangeStart, rangeEnd, fnMeta, str
   }
 
   return loops;
+}
+
+function extractCpuLoopPhases(loopClean, startLine, innerStartLine, ctx) {
+  const phases = [];
+  const lines = loopClean.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const ln = startLine + i;
+    if (ln <= innerStartLine) continue;
+    const t = lines[i].trim();
+    if (!t || t === '{' || t === '}' || t === 'else' || t === 'else {' || t.startsWith('#')) continue;
+
+    if (/\bif\s*\(|\?[^:]+:/.test(t)) {
+      phases.push({ line: ln, role: 'branch', label: 'branch · cond', warn: false });
+      continue;
+    }
+    if (ctx.layoutOrder === 'aos' && /\[\s*[A-Za-z_]\w*\s*\]\.[A-Za-z_]\w*/.test(t)) {
+      phases.push({ line: ln, role: 'load', label: `load · ⚠ AoS s${ctx.strideElems}`, warn: true });
+      continue;
+    }
+    if (ctx.strideElems > 1 && /\[[^\]]+\]/.test(t)) {
+      phases.push({ line: ln, role: 'load', label: `load · ⚠ strided s${ctx.strideElems}`, warn: true });
+      continue;
+    }
+    if (/^[A-Za-z_]\w*\s*(?:\+=|-=|\*=)/.test(t)) {
+      phases.push({ line: ln, role: 'reduce', label: 'reduce · accum', warn: false });
+      continue;
+    }
+    if (/\[[^\]]+\]\s*=/.test(t)) {
+      const hasMul = /\*/.test(t.replace(/\[[^\]]*\]/g, ''));
+      const hasAdd = /[+-]/.test(t.replace(/\[[^\]]*\]/g, ''));
+      if (hasMul && hasAdd) {
+        phases.push({ line: ln, role: 'compute', label: 'compute · FMA', warn: false });
+      } else if (hasMul || hasAdd) {
+        phases.push({ line: ln, role: 'compute', label: 'compute · arith', warn: false });
+      } else {
+        phases.push({ line: ln, role: 'copy', label: 'copy · contig', warn: false });
+      }
+      continue;
+    }
+    if (/\[[^\]]+\]/.test(t) && /=/.test(t)) {
+      phases.push({ line: ln, role: 'load', label: 'load · contig', warn: false });
+    }
+  }
+  return phases;
+}
+
+function extractCudaPhases(snippetClean, startLine, ctx) {
+  const phases = [];
+  const lines = snippetClean.split('\n');
+  let inInnerLoopDepth = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const ln = startLine + i;
+    if (ln === startLine) continue;
+    const t = lines[i].trim();
+    if (!t || t === '{' || t === '}' || t === 'else' || t === 'else {' || t.startsWith('#')) {
+      if (t === '}' && inInnerLoopDepth > 0) inInnerLoopDepth--;
+      continue;
+    }
+
+    if (/\b__shared__\b/.test(t)) {
+      const arr2d = t.match(/__shared__\s+(float|double|int)\s+[A-Za-z_]\w*\s*\[\s*(\d+)\s*\]\s*\[\s*(\d+)\s*\]/);
+      const arr1d = !arr2d && t.match(/__shared__\s+(float|double|int)\s+[A-Za-z_]\w*\s*\[\s*(\d+)\s*\]/);
+      let info = 'smem';
+      if (arr2d) {
+        const eb = arr2d[1] === 'double' ? 8 : 4;
+        const bytes = parseInt(arr2d[2], 10) * parseInt(arr2d[3], 10) * eb;
+        const sizeStr = bytes >= 1024 ? `${(bytes / 1024).toFixed(bytes % 1024 === 0 ? 0 : 1)}KB` : `${bytes}B`;
+        info = `${sizeStr} (${arr2d[2]}×${arr2d[3]})`;
+      } else if (arr1d) {
+        const eb = arr1d[1] === 'double' ? 8 : 4;
+        const bytes = parseInt(arr1d[2], 10) * eb;
+        info = bytes >= 1024 ? `${(bytes / 1024).toFixed(1)}KB` : `${bytes}B`;
+      }
+      phases.push({ line: ln, role: 'shared', label: `shared · ${info}`, warn: false });
+      continue;
+    }
+
+    if (/\b__syncthreads\s*\(/.test(t)) {
+      phases.push({ line: ln, role: 'sync', label: 'sync · block barrier', warn: false });
+      continue;
+    }
+    if (/\b__syncwarp\s*\(/.test(t)) {
+      phases.push({ line: ln, role: 'sync', label: 'sync · warp barrier', warn: false });
+      continue;
+    }
+
+    if (/\bif\s*\([^)]*threadIdx\.[xyz]\s*(?:&\s*1|%\s*2)/.test(t)) {
+      phases.push({ line: ln, role: 'branch', label: 'branch · ⚠ warp diverge (16/32w)', warn: true });
+      continue;
+    }
+
+    // Skip simple bounds check `if (idx < n)` to keep inline view clean
+    if (/^if\s*\(\s*[A-Za-z_]\w*\s*<\s*[A-Za-z0-9_]+\s*\)/.test(t)) {
+      continue;
+    }
+
+    if (/\b(?:threadIdx|blockIdx|blockDim|gridDim)\.[xyz]\b/.test(t) && !/\[/.test(t)) {
+      phases.push({ line: ln, role: 'index', label: 'index · thread map', warn: false });
+      continue;
+    }
+
+    if (/\bfor\s*\(/.test(t)) {
+      const itM = t.match(/\bfor\s*\([^;]*;\s*\w+\s*<\s*(\d+)/);
+      const iters = itM ? `${itM[1]}× ` : '';
+      phases.push({ line: ln, role: 'compute', label: `compute · ${iters}loop`, warn: false });
+      if (t.includes('{')) inInnerLoopDepth++;
+      continue;
+    }
+
+    // Skip repetitive scalar ops inside an already-labeled inner `for` loop
+    if (inInnerLoopDepth > 0) {
+      if (t.includes('}')) inInnerLoopDepth = Math.max(0, inInnerLoopDepth - 1);
+      continue;
+    }
+
+    if (ctx.sharedName && new RegExp(`\\b${ctx.sharedName}\\s*\\[`).test(t)) {
+      const isWriteToShared = new RegExp(`^${ctx.sharedName}\\s*\\[[^=]+\\]\\s*=`).test(t);
+      if (isWriteToShared) {
+        phases.push({ line: ln, role: 'copy', label: 'copy · gmem→smem · coalesced', warn: false });
+      } else if (ctx.bankConflictWay > 1) {
+        phases.push({ line: ln, role: 'compute', label: `compute · ⚠ smem ${ctx.bankConflictWay}-way conflict`, warn: true });
+      } else {
+        phases.push({ line: ln, role: 'compute', label: 'compute · smem 1-way (padded)', warn: false });
+      }
+      continue;
+    }
+
+    if (/\[[^\]]+\]/.test(t)) {
+      const mulM = t.match(/\[\s*[A-Za-z_]\w*\s*\*\s*(\d+)\s*\]/);
+      if (mulM && parseInt(mulM[1], 10) > 1) {
+        phases.push({ line: ln, role: 'copy', label: `copy · ⚠ uncoalesced s${mulM[1]}`, warn: true });
+        continue;
+      }
+      const noIdx = t.replace(/\[[^\]]*\]/g, '');
+      const hasArith = /[*\/]|\+[^+=]|-[^-=]/.test(noIdx);
+      if (hasArith && /\[[^\]]+\]\s*=/.test(t)) {
+        phases.push({ line: ln, role: 'compute', label: 'compute · gmem coalesced', warn: false });
+      } else {
+        phases.push({ line: ln, role: 'copy', label: 'copy · gmem coalesced', warn: false });
+      }
+    }
+  }
+  return phases;
 }
 
 export function parseCudaPreCompile(srcText, fileName = 'kernels.cu') {
@@ -368,6 +514,11 @@ export function parseCudaPreCompile(srcText, fileName = 'kernels.cu') {
       snippet: snippetRaw
     });
 
+    const phases = extractCudaPhases(snippetClean, startLine, {
+      sharedName: shDecl ? shDecl[1] : null,
+      bankConflictWay
+    });
+
     loops.push({
       id: `${name}#L${startLine}`,
       fnName: name,
@@ -381,6 +532,7 @@ export function parseCudaPreCompile(srcText, fileName = 'kernels.cu') {
         innerLoopLine: startLine,
         snippet: snippetRaw.trim()
       },
+      phases,
       preCompile: {
         shape: shDecl ? 'shared-tile' : 'gpu-map',
         dims: shDecl ? 2 : 1,
