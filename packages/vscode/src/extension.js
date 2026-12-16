@@ -134,7 +134,11 @@ function resolveLoopStateFor(entry, loop, { activeProfile = 'precise', cudaArch 
         ? baseLoop.postCompile[Object.keys(baseLoop.postCompile)[0]]
         : baseLoop.postCompile[activeProfile])
       : null;
-    if (basePost) delta = core.computePostDelta(basePost, post, targetKind);
+    if (basePost) {
+      delta = typeof core.computeLoopDelta === 'function'
+        ? core.computeLoopDelta(baseLoop, loop, { targetKind, activeProfile, basePost, currPost: post })
+        : core.computePostDelta(basePost, post, targetKind);
+    }
   }
   const hardware = (entry.compiledIr && entry.compiledIr.hardware) || (entry.pre && entry.pre.hardware) || null;
   return {
@@ -208,6 +212,9 @@ async function activate(context) {
   });
   const preDeco = vscode.window.createTextEditorDecorationType({
     after: { margin: '0 0 0 16px', color: '#0B6E99', fontStyle: 'italic' }
+  });
+  const infoDeco = vscode.window.createTextEditorDecorationType({
+    after: { margin: '0 0 0 16px', color: '#0B6E99', fontWeight: '500' }
   });
   const critDeco = vscode.window.createTextEditorDecorationType({
     after: { margin: '0 0 0 16px', color: '#DC2626', fontWeight: '700' }
@@ -286,7 +293,7 @@ async function activate(context) {
 
   function updateDecorations(editor) {
     if (!editor) return;
-    const okRanges = [], warnRanges = [], preRanges = [], critRanges = [], offCritRanges = [], phaseRanges = [], phaseWarnRanges = [];
+    const okRanges = [], warnRanges = [], preRanges = [], infoRanges = [], critRanges = [], offCritRanges = [], phaseRanges = [], phaseWarnRanges = [];
     const ovCtx = getOverlayForDoc(editor.document);
     const overlay = ovCtx ? ovCtx.overlay : null;
     const wsRoot = ovCtx ? ovCtx.root : null;
@@ -307,6 +314,7 @@ async function activate(context) {
       editor.setDecorations(okDeco, okRanges);
       editor.setDecorations(warnDeco, warnRanges);
       editor.setDecorations(preDeco, preRanges);
+      editor.setDecorations(infoDeco, infoRanges);
       editor.setDecorations(critDeco, critRanges);
       editor.setDecorations(offCritDeco, offCritRanges);
       editor.setDecorations(phaseDeco, phaseRanges);
@@ -338,9 +346,16 @@ async function activate(context) {
           renderOptions: { after: { contentText: `${ovPrefix}✎ PRE · ${st.pre.shape} · s${st.pre.strideElems} · compile` } }
         });
       } else if (st.delta && st.delta.status !== 'unchanged') {
-        const isReg = st.delta.status === 'regressed';
+        const isWarn = st.delta.status === 'regressed' || st.delta.contractStatus === 'verify-contract';
         const ovPrefix = ov ? `${core.formatOverlayBadge(ov)} · ` : '';
-        (isReg ? warnRanges : okRanges).push({ range, renderOptions: { after: { contentText: `${ovPrefix}${st.delta.inlineBadge}` } } });
+        (isWarn ? warnRanges : okRanges).push({ range, renderOptions: { after: { contentText: `${ovPrefix}${st.delta.inlineBadge}` } } });
+      } else if (st.pre.intentionalContract) {
+        const pinTag = st.hasBaseline ? (st.baselineSource === 'git-head' ? ' · 📌HEAD' : ' · 📌') : '';
+        const ovPrefix = ov ? `${core.formatOverlayBadge(ov)} · ` : '';
+        const txt = st.targetKind === 'gpu'
+          ? `${ovPrefix}ℹ ${st.post.activeLanes}/32w · ${st.post.registers}r · [strided:intentional · mem ${Math.round((st.post.sectorUtil ?? 1) * 100)}%]${pinTag}`
+          : `${ovPrefix}ℹ ${st.post.lanes}× · ${st.post.stepBytes}B · [strided:intentional · mem ${Math.round((st.post.cacheUtil ?? 1) * 100)}%]${pinTag}`;
+        infoRanges.push({ range, renderOptions: { after: { contentText: txt } } });
       } else if (st.targetKind === 'gpu') {
         const bn = st.post.bottleneck ? st.post.bottleneck.primary : 'mem-bw';
         const pinTag = st.hasBaseline ? (st.baselineSource === 'git-head' ? ' · 📌HEAD' : ' · 📌') : '';
@@ -395,6 +410,7 @@ async function activate(context) {
     editor.setDecorations(okDeco, okRanges);
     editor.setDecorations(warnDeco, warnRanges);
     editor.setDecorations(preDeco, preRanges);
+    editor.setDecorations(infoDeco, infoRanges);
     editor.setDecorations(critDeco, critRanges);
     editor.setDecorations(offCritDeco, offCritRanges);
     editor.setDecorations(phaseDeco, phaseRanges);
@@ -477,9 +493,12 @@ async function activate(context) {
         const deltaChip = st.delta
           ? `  \n\`${st.delta.inlineBadge}\`${st.baselineSource === 'git-head' ? ' *(vs Git HEAD)*' : ''} · [Clear Baseline](command:mouselens.clearBaseline)`
           : (st.post && !st.dirty ? ` · [📌 Pin](command:mouselens.pinBaseline) · [Git HEAD](command:mouselens.pinBaselineFromGitHead)` : '');
+        const contractLine = (st.delta && Array.isArray(st.delta.contractWarnings) && st.delta.contractWarnings.length > 0)
+          ? `  \n⚠ **Contract Check:** ${st.delta.contractWarnings.join(' · ')}`
+          : '';
         const fixes = core.computeFixHints({ pre: st.pre, post: st.post, targetKind: st.targetKind });
-        const fixLine = fixes.length > 0 ? `  \n**Fix:** \`${fixes[0].short}\`` : '';
-        md.appendMarkdown(`**mouselens** · ${preChip}  \n${postChip}${deltaChip}${fixLine}\n\n![mouselens scope](${uri})`);
+        const fixLine = fixes.length > 0 ? `  \n**${fixes[0].labelPrefix || 'Fix'}:** \`${fixes[0].short}\`` : '';
+        md.appendMarkdown(`**mouselens** · ${preChip}  \n${postChip}${deltaChip}${contractLine}${fixLine}\n\n![mouselens scope](${uri})`);
         return new vscode.Hover(md);
       }
     }
@@ -529,6 +548,20 @@ async function activate(context) {
             action.command = { command: f.command, title: f.title };
             actions.push(action);
           }
+        }
+        if (fixes.some(f => f.safety === 'CONTRACT_LAYOUT') && !st.pre?.intentionalContract) {
+          const headerLn = Math.max(0, (st.loop.source?.loopLines?.[0] || 1) - 1);
+          const headerText = doc.lineAt(Math.min(headerLn, doc.lineCount - 1)).text;
+          const indent = (headerText.match(/^(\s*)/) || ['', ''])[1];
+          const ackAction = new vscode.CodeAction(
+            'mouselens: Mark stride/layout as intentional (// mouselens: intentional)',
+            vscode.CodeActionKind.QuickFix
+          );
+          const edit = new vscode.WorkspaceEdit();
+          edit.insert(doc.uri, new vscode.Position(headerLn, 0), `${indent}// mouselens: intentional\n`);
+          ackAction.edit = edit;
+          ackAction.isPreferred = false;
+          actions.push(ackAction);
         }
         return actions;
       }
@@ -950,7 +983,7 @@ async function activate(context) {
     output, hoverDisp, codeActionDisp, webviewDisp,
     compileCmd, pinBaselineCmd, pinGitHeadCmd, clearBaselineCmd, toggleCmd, togglePhaseCmd, importReportCmd,
     editDisp, saveDisp, selDisp, actDisp, overlayWatcher,
-    okDeco, warnDeco, preDeco, critDeco, offCritDeco, phaseDeco, phaseWarnDeco
+    okDeco, warnDeco, preDeco, infoDeco, critDeco, offCritDeco, phaseDeco, phaseWarnDeco
   );
 }
 

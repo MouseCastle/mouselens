@@ -77,6 +77,63 @@ function lineAt(text, pos) {
   return line;
 }
 
+const INTENTIONAL_PRAGMA_RE = /(?:\/\/\s*mouselens:\s*(?:intentional|keep-stride)\b|\/\*\s*mouselens:\s*(?:intentional|keep-stride)\s*\*\/)/i;
+
+function hasIntentionalPragma(rawSrc, startLine, endLine) {
+  const lines = String(rawSrc || '').split('\n');
+  const from = Math.max(0, startLine - 2); // includes line immediately above loop/kernel header
+  const to = Math.min(lines.length - 1, Math.max(startLine - 1, endLine - 1));
+  for (let i = from; i <= to; i++) {
+    if (INTENTIONAL_PRAGMA_RE.test(lines[i])) return true;
+  }
+  return false;
+}
+
+/**
+ * Verifies whether padding a 2D `__shared__ T name[R][C]` -> `[R][C+1]` is mechanically safe:
+ * safe ONLY if every occurrence of `name` outside the declaration is strictly a 2D subscript
+ * `name[...][...]` without `&` address-of, pointer decay/cast, helper call, or `sizeof(name)`.
+ */
+function checkSharedPadSafety(snippetClean, shDecl) {
+  if (!shDecl) return { sharedPadSafe: null, sharedPadBlockReason: null };
+  const name = shDecl[1];
+  const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const bodyWithoutDecl = snippetClean.replace(shDecl[0], ' ');
+  const blockReason = 'raw pointer / sizeof / helper reference depends on unpadded row stride';
+
+  if (new RegExp(`\\bsizeof\\s*(?:\\(\\s*${esc}\\s*\\)|${esc}\\b)`).test(bodyWithoutDecl)) {
+    return { sharedPadSafe: false, sharedPadBlockReason: blockReason };
+  }
+
+  const refRe = new RegExp(`\\b${esc}\\b`, 'g');
+  let rm;
+  while ((rm = refRe.exec(bodyWithoutDecl)) !== null) {
+    // Reject `&name` (e.g. `&tile[0][0]`) or pointer-cast / decay / helper call
+    const before = bodyWithoutDecl.slice(Math.max(0, rm.index - 16), rm.index);
+    if (/&\s*$/.test(before)) {
+      return { sharedPadSafe: false, sharedPadBlockReason: blockReason };
+    }
+    let p = rm.index + name.length;
+    while (p < bodyWithoutDecl.length && /\s/.test(bodyWithoutDecl[p])) p++;
+    if (bodyWithoutDecl[p] !== '[') {
+      return { sharedPadSafe: false, sharedPadBlockReason: blockReason };
+    }
+    // Walk first `[...]`
+    let depth = 0;
+    while (p < bodyWithoutDecl.length) {
+      if (bodyWithoutDecl[p] === '[') depth++;
+      else if (bodyWithoutDecl[p] === ']') { depth--; if (depth === 0) { p++; break; } }
+      p++;
+    }
+    while (p < bodyWithoutDecl.length && /\s/.test(bodyWithoutDecl[p])) p++;
+    if (bodyWithoutDecl[p] !== '[') {
+      return { sharedPadSafe: false, sharedPadBlockReason: blockReason };
+    }
+  }
+
+  return { sharedPadSafe: true, sharedPadBlockReason: null };
+}
+
 function gcd(a, b) {
   return b === 0 ? a : gcd(b, a % b);
 }
@@ -288,7 +345,9 @@ function extractLoopsInRange(cleanSrc, rawSrc, rangeStart, rangeEnd, fnMeta, str
     const exprPreview = stmtLines.slice(-1)[0] || header;
     const loopIndex = loops.length;
     const id = `${fnMeta.name}#L${innerStartLine}`;
-    const phases = extractCpuLoopPhases(loopClean, startLine, innerStartLine, { layoutOrder, strideElems });
+    const intentionalContract = hasIntentionalPragma(rawSrc, startLine, endLine);
+    const hasInPlaceDependence = dims >= 2 && Boolean(output && inputs.includes(output));
+    const phases = extractCpuLoopPhases(loopClean, startLine, innerStartLine, { layoutOrder, strideElems, intentionalContract });
 
     loops.push({
       id,
@@ -319,7 +378,9 @@ function extractLoopsInRange(cleanSrc, rawSrc, rangeStart, rangeEnd, fnMeta, str
         strideBytes,
         symbolicStride: dims === 2 && layoutOrder === 'col',
         dependency,
-        restrict: fnMeta.restrict
+        restrict: fnMeta.restrict,
+        intentionalContract,
+        hasInPlaceDependence
       }
     });
 
@@ -344,11 +405,21 @@ function extractCpuLoopPhases(loopClean, startLine, innerStartLine, ctx) {
       continue;
     }
     if (ctx.layoutOrder === 'aos' && /\[\s*[A-Za-z_]\w*\s*\]\.[A-Za-z_]\w*/.test(t)) {
-      phases.push({ line: ln, role: 'load', label: `load · ⚠ AoS s${ctx.strideElems}`, warn: true });
+      phases.push({
+        line: ln,
+        role: 'load',
+        label: ctx.intentionalContract ? `load · AoS s${ctx.strideElems} (intentional)` : `load · ⚠ AoS s${ctx.strideElems}`,
+        warn: !ctx.intentionalContract
+      });
       continue;
     }
     if (ctx.strideElems > 1 && /\[[^\]]+\]/.test(t)) {
-      phases.push({ line: ln, role: 'load', label: `load · ⚠ strided s${ctx.strideElems}`, warn: true });
+      phases.push({
+        line: ln,
+        role: 'load',
+        label: ctx.intentionalContract ? `load · strided s${ctx.strideElems} (intentional)` : `load · ⚠ strided s${ctx.strideElems}`,
+        warn: !ctx.intentionalContract
+      });
       continue;
     }
     if (/^[A-Za-z_]\w*\s*(?:\+=|-=|\*=)/.test(t)) {
@@ -460,7 +531,12 @@ function extractCudaPhases(snippetClean, startLine, ctx) {
     if (/\[[^\]]+\]/.test(t)) {
       const mulM = t.match(/\[\s*[A-Za-z_]\w*\s*\*\s*(\d+)\s*\]/);
       if (mulM && parseInt(mulM[1], 10) > 1) {
-        phases.push({ line: ln, role: 'copy', label: `copy · ⚠ uncoalesced s${mulM[1]}`, warn: true });
+        phases.push({
+          line: ln,
+          role: 'copy',
+          label: ctx.intentionalContract ? `copy · strided s${mulM[1]} (intentional)` : `copy · ⚠ uncoalesced s${mulM[1]}`,
+          warn: !ctx.intentionalContract
+        });
         continue;
       }
       const noIdx = t.replace(/\[[^\]]*\]/g, '');
@@ -515,6 +591,8 @@ export function parseCudaPreCompile(srcText, fileName = 'kernels.cu') {
 
     const effectiveStride = shDecl ? 1 : strideElems;
     const sourceHash = hashSource(snippetRaw);
+    const intentionalContract = hasIntentionalPragma(raw, startLine, endLine);
+    const { sharedPadSafe, sharedPadBlockReason } = checkSharedPadSafety(snippetClean, shDecl);
 
     functions.push({
       name,
@@ -527,7 +605,8 @@ export function parseCudaPreCompile(srcText, fileName = 'kernels.cu') {
 
     const phases = extractCudaPhases(snippetClean, startLine, {
       sharedName: shDecl ? shDecl[1] : null,
-      bankConflictWay
+      bankConflictWay,
+      intentionalContract
     });
 
     loops.push({
@@ -564,6 +643,9 @@ export function parseCudaPreCompile(srcText, fileName = 'kernels.cu') {
         restrict: true,
         sharedCols,
         bankConflictWay,
+        sharedPadSafe,
+        sharedPadBlockReason,
+        intentionalContract,
         loopIters
       }
     });

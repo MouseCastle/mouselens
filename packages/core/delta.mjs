@@ -138,3 +138,103 @@ export function computePostDelta(basePost, currPost, targetKind = 'cpu') {
       : (status === 'improved' ? `⚡ Δ ${summary}` : (status === 'mixed' ? `Δ ${summary}` : '📌 =baseline'))
   };
 }
+
+/**
+ * Detects semantic / data-contract drift between baseline PRE and current PRE.
+ * Note: 2D/3D out-of-place `col -> row` loop interchange preserves caller buffer layout
+ * and therefore returns `contractStatus: 'preserved'`.
+ */
+export function computeContractDrift(basePre, currPre, { baseProfile = null, currProfile = null } = {}) {
+  const contractCodes = [];
+  const contractWarnings = [];
+  if (!basePre || !currPre) {
+    return { contractStatus: 'preserved', contractCodes, contractWarnings };
+  }
+
+  // 1. 1D stride mutation or AoS -> non-AoS layout change
+  const baseDims = basePre.dims || 1;
+  const currDims = currPre.dims || 1;
+  if (baseDims === 1 && currDims === 1 && basePre.strideElems !== currPre.strideElems) {
+    contractCodes.push('STRIDE_CONTRACT_CHANGED');
+    contractWarnings.push(`1D stride s${basePre.strideElems}→s${currPre.strideElems} changed — verify upstream buffer layout matches`);
+  } else if (basePre.layoutOrder === 'aos' && currPre.layoutOrder !== 'aos') {
+    contractCodes.push('STRIDE_CONTRACT_CHANGED');
+    contractWarnings.push(`AoS→${currPre.layoutOrder || 'linear'} layout changed — verify producer/caller ABI matches`);
+  }
+
+  // 2. Alias contract tightened (`__restrict` added)
+  if (basePre.restrict === false && currPre.restrict === true) {
+    contractCodes.push('ALIAS_CONTRACT_TIGHTENED');
+    contractWarnings.push('__restrict added — verify callers never pass overlapping pointers');
+  }
+
+  // 3. Precision / FP associativity changed
+  const elemChanged = Boolean(basePre.elemBytes && currPre.elemBytes && basePre.elemBytes !== currPre.elemBytes);
+  const fpRelaxed = currPre.shape === 'reduce' && baseProfile === 'precise' && currProfile === 'fast';
+  if (elemChanged || fpRelaxed) {
+    contractCodes.push('PRECISION_CONTRACT_CHANGED');
+    contractWarnings.push('FP precision/associativity changed — verify numerical tolerance');
+  }
+
+  // 4. Conditional branch removed
+  if (basePre.hasBranch === true && currPre.hasBranch === false) {
+    contractCodes.push('BRANCH_CONTRACT_CHANGED');
+    contractWarnings.push('Conditional branch removed — verify edge/mask equivalence');
+  }
+
+  return {
+    contractStatus: contractWarnings.length > 0 ? 'verify-contract' : 'preserved',
+    contractCodes,
+    contractWarnings
+  };
+}
+
+/**
+ * Full loop-level delta combining mechanical POST deltas with PRE semantic contract drift.
+ */
+export function computeLoopDelta(baseLoop, currLoop, {
+  targetKind = null,
+  activeProfile = 'precise',
+  baseProfile = null,
+  currProfile = null,
+  basePost = null,
+  currPost = null
+} = {}) {
+  const kind = targetKind || currLoop?.targetKind || baseLoop?.targetKind || 'cpu';
+  const resolvePost = (loop, explicit) => {
+    if (explicit) return explicit;
+    if (!loop || !loop.postCompile) return null;
+    return kind === 'gpu'
+      ? loop.postCompile[Object.keys(loop.postCompile)[0]]
+      : (loop.postCompile[activeProfile] || loop.postCompile[Object.keys(loop.postCompile)[0]]);
+  };
+
+  const bPost = resolvePost(baseLoop, basePost);
+  const cPost = resolvePost(currLoop, currPost);
+  const baseDelta = computePostDelta(bPost, cPost, kind);
+  if (!baseDelta) return null;
+
+  const basePre = baseLoop?.preCompile || null;
+  const currPre = currLoop?.preCompile || null;
+  const drift = computeContractDrift(basePre, currPre, {
+    baseProfile: baseProfile || activeProfile,
+    currProfile: currProfile || activeProfile
+  });
+
+  let inlineBadge = baseDelta.inlineBadge;
+  if (basePre && currPre) {
+    if (drift.contractStatus === 'verify-contract') {
+      inlineBadge = `${inlineBadge} · ⚠ verify-contract`;
+    } else if (baseDelta.status === 'improved') {
+      inlineBadge = `${inlineBadge} · ✓ contract-safe`;
+    }
+  }
+
+  return {
+    ...baseDelta,
+    contractStatus: drift.contractStatus,
+    contractCodes: drift.contractCodes,
+    contractWarnings: drift.contractWarnings,
+    inlineBadge
+  };
+}

@@ -26,7 +26,7 @@ import {
   isHeaderFile,
   buildLineDirective
 } from './compile-db.mjs';
-import { computePostDelta, findMatchingBaselineLoop } from './delta.mjs';
+import { computePostDelta, computeContractDrift, computeLoopDelta, findMatchingBaselineLoop } from './delta.mjs';
 import { loadOverlay, findOverlayFile, getOverlayEntriesForFile, matchOverlayForLine, reanchorOverlayEntries, formatOverlayBadge } from './overlay.mjs';
 import { computeFixHints } from './fixes.mjs';
 import {
@@ -57,7 +57,7 @@ export {
   isHeaderFile,
   buildLineDirective
 } from './compile-db.mjs';
-export { computePostDelta, findMatchingBaselineLoop } from './delta.mjs';
+export { computePostDelta, computeContractDrift, computeLoopDelta, findMatchingBaselineLoop } from './delta.mjs';
 export { loadOverlay, findOverlayFile, getOverlayEntriesForFile, matchOverlayForLine, reanchorOverlayEntries, formatOverlayBadge } from './overlay.mjs';
 export { computeFixHints } from './fixes.mjs';
 export {

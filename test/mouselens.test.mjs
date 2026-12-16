@@ -34,6 +34,8 @@ import {
   parsePtxEntries,
   resolveKernelKey,
   computePostDelta,
+  computeContractDrift,
+  computeLoopDelta,
   loadOverlay,
   findOverlayFile,
   getOverlayEntriesForFile,
@@ -1350,5 +1352,140 @@ describe('mouselens v0.4.2 · Compiler & Profiler Version Compatibility Suite', 
     assert.equal(perfOv.entries[0].line, 44);
     assert.equal(perfOv.entries[0].critical, true);
     assert.equal(perfOv.entries[1].critical, false);
+  });
+});
+
+describe('mouselens v0.4.3 · Semantic & Data-Contract Integrity Suite', () => {
+  it('blocks unsafe 2D __shared__ padding on pointer cast / sizeof / helper refs while allowing pure 2D subscript tiles', () => {
+    const safeCu = [
+      '__global__ void safe_tile(const float* __restrict__ in, float* __restrict__ out) {',
+      '  __shared__ float tile[32][32];',
+      '  int tx = threadIdx.x; int ty = threadIdx.y;',
+      '  tile[ty][tx] = in[ty * 32 + tx];',
+      '  __syncthreads();',
+      '  out[ty * 32 + tx] = tile[tx][ty];',
+      '}'
+    ].join('\n');
+    const safePre = analyzePre(safeCu, { fileName: 'safe.cu' });
+    assert.equal(safePre.loops[0].preCompile.sharedPadSafe, true);
+    const safeFixes = computeFixHints({ pre: safePre.loops[0].preCompile, post: { bankConflictWay: 32, bottleneck: { primary: 'bank-conflict' } }, targetKind: 'gpu' });
+    const safePad = safeFixes.find(f => f.id === 'gpu-pad-shared');
+    assert.equal(safePad.safety, 'SAFE_LOCAL');
+    assert.equal(safePad.labelPrefix, 'Fix [local-safe]');
+    assert.equal(safePad.editKind, 'pad-shared');
+
+    const unsafeCastCu = [
+      '__global__ void unsafe_cast(const float* __restrict__ in, float* __restrict__ out) {',
+      '  __shared__ float tile[32][32];',
+      '  float* raw = (float*)tile;',
+      '  int tx = threadIdx.x; int ty = threadIdx.y;',
+      '  raw[ty * 32 + tx] = in[ty * 32 + tx];',
+      '  __syncthreads();',
+      '  out[ty * 32 + tx] = tile[tx][ty];',
+      '}'
+    ].join('\n');
+    const unsafeCastPre = analyzePre(unsafeCastCu, { fileName: 'unsafe_cast.cu' });
+    assert.equal(unsafeCastPre.loops[0].preCompile.sharedPadSafe, false);
+    const castFixes = computeFixHints({ pre: unsafeCastPre.loops[0].preCompile, post: { bankConflictWay: 32, bottleneck: { primary: 'bank-conflict' } }, targetKind: 'gpu' });
+    const castPad = castFixes.find(f => f.id === 'gpu-pad-shared');
+    assert.equal(castPad.safety, 'BLOCK_UNSAFE');
+    assert.equal(castPad.labelPrefix, 'Blocked [unsafe]');
+    assert.equal(castPad.editKind, null);
+
+    const unsafeSizeofCu = [
+      '__global__ void unsafe_sizeof(const float* __restrict__ in, float* __restrict__ out) {',
+      '  __shared__ float tile[32][32];',
+      '  int bytes = sizeof(tile);',
+      '  int tx = threadIdx.x; int ty = threadIdx.y;',
+      '  tile[ty][tx] = in[ty * 32 + tx] + bytes;',
+      '  __syncthreads();',
+      '  out[ty * 32 + tx] = tile[tx][ty];',
+      '}'
+    ].join('\n');
+    const sizeofPre = analyzePre(unsafeSizeofCu, { fileName: 'unsafe_sizeof.cu' });
+    assert.equal(sizeofPre.loops[0].preCompile.sharedPadSafe, false);
+  });
+
+  it('classifies 1D stride-8 as CONTRACT_LAYOUT, blocks in-place 2D loop swap, and respects // mouselens: intentional pragma', () => {
+    const stridedCpp = [
+      'float sample_channel(const float* __restrict b, int n) {',
+      '  float s = 0.0f;',
+      '  for (int i = 0; i < n; ++i) s += b[i * 8];',
+      '  return s;',
+      '}'
+    ].join('\n');
+    const sPre = analyzePre(stridedCpp, { fileName: 'stride.cpp' });
+    assert.equal(sPre.loops[0].preCompile.intentionalContract, false);
+    const sFixes = computeFixHints({ pre: sPre.loops[0].preCompile, post: { lanes: 1, strideElems: 8, cacheUtil: 0.125, bottleneck: { primary: 'cache-waste' } }, targetKind: 'cpu' });
+    const strideHint = sFixes.find(f => f.id === 'cpu-stride');
+    assert.equal(strideHint.safety, 'CONTRACT_LAYOUT');
+    assert.equal(strideHint.labelPrefix, 'Tradeoff [data-contract]');
+    assert.equal(strideHint.editKind, null);
+    assert.match(strideHint.short, /corrupts data/);
+
+    // Adding `// mouselens: intentional` silences nagging while preserving mechanical stride metrics
+    const intentionalCpp = [
+      'float sample_channel(const float* __restrict b, int n) {',
+      '  float s = 0.0f;',
+      '  // mouselens: intentional',
+      '  for (int i = 0; i < n; ++i) s += b[i * 8];',
+      '  return s;',
+      '}'
+    ].join('\n');
+    const iPre = analyzePre(intentionalCpp, { fileName: 'stride_ok.cpp' });
+    assert.equal(iPre.loops[0].preCompile.intentionalContract, true);
+    assert.equal(iPre.loops[0].preCompile.strideElems, 8, 'Mechanical stride must still be preserved');
+    assert.equal(iPre.loops[0].phases.some(p => p.warn), false, 'Intentional loop phases must not emit orange warnings');
+    const iFixes = computeFixHints({ pre: iPre.loops[0].preCompile, post: { lanes: 1, strideElems: 8, cacheUtil: 0.125, bottleneck: { primary: 'cache-waste' } }, targetKind: 'cpu' });
+    assert.deepEqual(iFixes, []);
+
+    // In-place 2D col-major read/write blocks direct loop swap
+    const inPlace2d = [
+      'void inplace_col(float* __restrict a, int N) {',
+      '  for (int i = 0; i < N; ++i) {',
+      '    for (int j = 0; j < N; ++j) {',
+      '      a[j * N + i] = a[j * N + i] * 2.0f;',
+      '    }',
+      '  }',
+      '}'
+    ].join('\n');
+    const ipPre = analyzePre(inPlace2d, { fileName: 'inplace.cpp' });
+    assert.equal(ipPre.loops[0].preCompile.hasInPlaceDependence, true);
+    const ipFixes = computeFixHints({ pre: ipPre.loops[0].preCompile, post: { lanes: 1, bottleneck: { primary: 'cache-waste' } }, targetKind: 'cpu' });
+    assert.equal(ipFixes[0].safety, 'BLOCK_UNSAFE');
+    assert.equal(ipFixes[0].labelPrefix, 'Blocked [unsafe]');
+  });
+
+  it('detects semantic contract drift in computeLoopDelta (STRIDE_CONTRACT_CHANGED, ALIAS_CONTRACT_TIGHTENED) vs contract-safe 2D/3D loop interchange', () => {
+    // 1. Mutating 1D stride s8 -> s1 triggers STRIDE_CONTRACT_CHANGED (`⚠ verify-contract`)
+    const badStrideDelta = computeLoopDelta(
+      { targetKind: 'cpu', preCompile: { dims: 1, strideElems: 8, layoutOrder: 'linear', restrict: true, elemBytes: 4 }, postCompile: { precise: { lanes: 1, cacheUtil: 0.125, guardBranches: 0, bottleneck: { primary: 'cache-waste', stackSpills: 0 } } } },
+      { targetKind: 'cpu', preCompile: { dims: 1, strideElems: 1, layoutOrder: 'linear', restrict: true, elemBytes: 4 }, postCompile: { precise: { lanes: 8, cacheUtil: 1.0, guardBranches: 0, bottleneck: { primary: 'mem-bw', stackSpills: 0 } } } },
+      { activeProfile: 'precise' }
+    );
+    assert.equal(badStrideDelta.contractStatus, 'verify-contract');
+    assert.ok(badStrideDelta.contractCodes.includes('STRIDE_CONTRACT_CHANGED'));
+    assert.match(badStrideDelta.inlineBadge, /verify-contract/);
+
+    // 2. Adding __restrict triggers ALIAS_CONTRACT_TIGHTENED
+    const aliasDelta = computeLoopDelta(
+      { targetKind: 'cpu', preCompile: { dims: 1, strideElems: 1, layoutOrder: 'linear', restrict: false, elemBytes: 4 }, postCompile: { precise: { lanes: 8, cacheUtil: 1.0, guardBranches: 2, bottleneck: { primary: 'mem-bw', stackSpills: 0 } } } },
+      { targetKind: 'cpu', preCompile: { dims: 1, strideElems: 1, layoutOrder: 'linear', restrict: true, elemBytes: 4 }, postCompile: { precise: { lanes: 8, cacheUtil: 1.0, guardBranches: 0, bottleneck: { primary: 'mem-bw', stackSpills: 0 } } } },
+      { activeProfile: 'precise' }
+    );
+    assert.equal(aliasDelta.contractStatus, 'verify-contract');
+    assert.ok(aliasDelta.contractCodes.includes('ALIAS_CONTRACT_TIGHTENED'));
+    assert.match(aliasDelta.contractWarnings[0], /__restrict added/);
+
+    // 3. Out-of-place 2D/3D col -> row loop interchange (ijk -> ikj) is contract-safe (`✓ contract-safe`)
+    const interchangeDelta = computeLoopDelta(
+      { targetKind: 'cpu', preCompile: { dims: 2, strideElems: 8, layoutOrder: 'col', restrict: true, elemBytes: 4 }, postCompile: { precise: { lanes: 1, cacheUtil: 0.125, guardBranches: 0, bottleneck: { primary: 'cache-waste', stackSpills: 0 } } } },
+      { targetKind: 'cpu', preCompile: { dims: 2, strideElems: 1, layoutOrder: 'row', restrict: true, elemBytes: 4 }, postCompile: { precise: { lanes: 8, cacheUtil: 1.0, guardBranches: 0, bottleneck: { primary: 'mem-bw', stackSpills: 0 } } } },
+      { activeProfile: 'precise' }
+    );
+    assert.equal(interchangeDelta.status, 'improved');
+    assert.equal(interchangeDelta.contractStatus, 'preserved');
+    assert.equal(interchangeDelta.contractWarnings.length, 0);
+    assert.match(interchangeDelta.inlineBadge, /✓ contract-safe/);
   });
 });
