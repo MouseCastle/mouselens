@@ -1,20 +1,25 @@
 # mouselens for VS Code
 
-Mechanical **PRE (AST)** vs. **POST (MSVC AVX2 / CUDA `nvcc`)** hardware execution inspector right inside your editor.
+Inline compiler, profiler, and Before/After optimization lens for **C/C++**, **CUDA**, and **Python** right inside VS Code / Cursor.
 
 ## Features
-- **0 ms PRE inline badges**: Shows literal loop shape, stride, 2D/3D layout, AoS struct stride, and CUDA shared-memory bank geometry as you edit.
-- **Hover Animated SVG**: Hover any C/C++ loop or CUDA `__global__` kernel to see an animated cache-line / warp scope with **3-axis Hardware Peak Baseline Gauges** (`Cache · SIMD · Clean/Roof` or `Mem/Bank · Warp · Roof`).
-- **Live 30 fps Micro-Scope Sidebar**: Cursor-synced Canvas inspector with `/fp:precise <-> /fp:fast`, `alias`, and `ASM/PTX` toggles.
-- **Zero-config Windows toolchain discovery**: Automatically locates MSVC (`cl.exe` via PATH or `vswhere.exe` + `vcvars64.bat`) and CUDA (`nvcc.exe` via PATH or `CUDA_PATH`).
+- **0 ms PRE Inline Badges & Line-Level Phases**: Shows loop shape, stride, 2D/3D layout, AoS struct stride, CUDA shared-memory bank geometry, and subtle line-level role badges (`shared`, `index`, `copy`, `sync`, `branch`, `compute`, `load`, `reduce`).
+- **Real Repository Compilation (`compile_commands.json` + Multi-Compiler)**: Auto-discovers `compile_commands.json` and supports **MSVC**, **Clang**, **GCC**, and **CUDA `nvcc/ptxas`**.
+- **Pin Baseline & Inline Delta (`📌`)**: Pin a compiled snapshot before making changes or reviewing an agent patch, and see live inline deltas (`⚡ Δ 1×→8× · regs 54→36 · spill 24B→0B`) or automatic regression alerts (`⚠ REGRESSION`).
+- **Hover Animated SVG + Deterministic Quick Fixes**: Hover any loop/kernel for a 3-axis hardware baseline SVG + 1-line `Fix:` prescription, and press `Ctrl+.` for 1-click fixes (`tile[32][32] → [32][33]`, `__launch_bounds__`, `/fp:fast`).
+- **Live 30 fps Micro-Scope Sidebar & Cursor-Synced ASM/PTX**: Moving your cursor highlights and scrolls directly to the corresponding MSVC ASM or CUDA PTX (`.loc`) instructions.
+- **External Profiler Overlay (`.mouselens/overlay.json`)**: Watches `.mouselens/overlay.json` (imported from `ncu`, `perf`, or `mousetrap`) for Critical-Path gating (`🔥 CRIT` vs `⚪ OFF-CRIT`) across C/C++, CUDA, and Python (`.py`).
 
 ## Shortcuts & Commands
 - `Ctrl+Alt+M` (`Cmd+Alt+M` on macOS) or ⚡ icon in editor title bar: **mouselens: Compile & Observe Current File**
-- Command Palette: **mouselens: Toggle CPU Compiler Profile (/fp:precise <-> /fp:fast)**
+- 📌 icon in editor title bar: **mouselens: Pin Current Snapshot as Baseline**
+- Command Palette: **mouselens: Clear Pinned Baseline**, **mouselens: Toggle Line-Level Phase Badges**, **mouselens: Toggle CPU Compiler Profile**
 
 ## Settings
+- `mouselens.compiler`: `auto` | `msvc` | `clang` | `gcc`
+- `mouselens.compileCommandsPath`: optional explicit path to `compile_commands.json`
 - `mouselens.defaultCpuProfile`: `precise` | `fast`
 - `mouselens.cudaArch`: target SM architecture (default `sm_86`)
-- `mouselens.msvcPath`: optional explicit path to `cl.exe`
-- `mouselens.nvccPath`: optional explicit path to `nvcc.exe`
+- `mouselens.msvcPath` / `mouselens.clangPath` / `mouselens.gccPath` / `mouselens.nvccPath`: optional explicit compiler paths
 - `mouselens.autoCompileOnSave`: re-compile automatically on save (`false` by default)
+- `mouselens.showPhaseBadges`: show line-level role badges inside kernels and loops (`true` by default)

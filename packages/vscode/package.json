@@ -2,7 +2,7 @@
   "name": "mouselens-vscode",
   "displayName": "mouselens",
   "description": "Code-to-hardware visual execution inspector: mechanical PRE (AST) vs POST (MSVC AVX2 / CUDA nvcc) hover SVG & 3-axis baseline micro-scope.",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "publisher": "mousecastle",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -29,7 +29,8 @@
   "activationEvents": [
     "onLanguage:c",
     "onLanguage:cpp",
-    "onLanguage:cuda-cpp"
+    "onLanguage:cuda-cpp",
+    "onLanguage:python"
   ],
   "main": "./src/extension.js",
   "contributes": {
@@ -43,6 +44,22 @@
       {
         "command": "mouselens.toggleProfile",
         "title": "Toggle CPU Compiler Profile (/fp:precise <-> /fp:fast)",
+        "category": "mouselens"
+      },
+      {
+        "command": "mouselens.pinBaseline",
+        "title": "Pin Current Snapshot as Baseline",
+        "category": "mouselens",
+        "icon": "$(pin)"
+      },
+      {
+        "command": "mouselens.clearBaseline",
+        "title": "Clear Pinned Baseline",
+        "category": "mouselens"
+      },
+      {
+        "command": "mouselens.togglePhaseBadges",
+        "title": "Toggle Line-Level Phase Badges (shared/index/copy/compute)",
         "category": "mouselens"
       }
     ],
@@ -58,6 +75,11 @@
       "editor/title": [
         {
           "command": "mouselens.compileCurrent",
+          "when": "editorLangId == c || editorLangId == cpp || editorLangId == cuda-cpp",
+          "group": "navigation"
+        },
+        {
+          "command": "mouselens.pinBaseline",
           "when": "editorLangId == c || editorLangId == cpp || editorLangId == cuda-cpp",
           "group": "navigation"
         }
@@ -85,6 +107,32 @@
           "default": "",
           "description": "Optional explicit path to MSVC cl.exe. Leave empty to auto-discover via PATH or vswhere.exe."
         },
+        "mouselens.compiler": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "msvc",
+            "clang",
+            "gcc"
+          ],
+          "default": "auto",
+          "description": "CPU C/C++ compiler adapter ('auto' selects from compile_commands.json or platform default)."
+        },
+        "mouselens.clangPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional explicit path to clang++ / clang. Leave empty to auto-discover via PATH."
+        },
+        "mouselens.gccPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional explicit path to g++ / gcc. Leave empty to auto-discover via PATH."
+        },
+        "mouselens.compileCommandsPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional explicit path to compile_commands.json. Leave empty to auto-discover from workspace."
+        },
         "mouselens.nvccPath": {
           "type": "string",
           "default": "",
@@ -94,6 +142,11 @@
           "type": "boolean",
           "default": false,
           "description": "Automatically re-compile and refresh POST observations when saving a C/C++/CUDA file."
+        },
+        "mouselens.showPhaseBadges": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show subtle line-level role badges (shared, index, copy, sync, compute, branch) inside CUDA kernels and CPU loops."
         }
       }
     },

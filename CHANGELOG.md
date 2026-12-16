@@ -4,6 +4,21 @@ All notable changes to `mouselens` are documented here.
 Package versions (`package.json` & `packages/vscode/package.json`) follow Lockstep SemVer (`0.MINOR.PATCH` pre-1.0).
 `IR_SCHEMA_VERSION` (`packages/core/ir.mjs`) is bumped independently only when the IR schema contract changes.
 
+## [0.3.0] - 2026-12-16
+- **Real Repository Support (`compile_commands.json` + Clang/GCC Adapters)**:
+  - Added `packages/core/compile-db.mjs` to auto-discover `compile_commands.json` and inherit `-I`, `-isystem`, `-D`, `-std=`, and `--cuda-gpu-arch=` flags for real multi-header C++/CUDA repositories.
+  - Added `packages/core/adapters/clang.mjs` (`-Rpass=loop-vectorize`) and `packages/core/adapters/gcc.mjs` (`-fopt-info-vec-all`) alongside MSVC and CUDA `nvcc` auto-dispatch.
+  - Added POST-line Source-of-Truth fallback in `analyzePost()` so compiler remarks still synthesize line-anchored badges when `pre-ast.mjs` misses modern C++ syntax (trailing returns, lambdas, macros).
+- **Before / After Baseline Delta (`📌 Pin Baseline`)**:
+  - Added `packages/core/delta.mjs` and VS Code commands (`mouselens.pinBaseline`, `mouselens.clearBaseline`) to pin a compiled snapshot and render inline deltas (`⚡ Δ 1×→8× · regs 54→36 · spill 24B→0B`) with automatic regression alerts (`⚠ REGRESSION`).
+- **Actionable Optimization Workflow (Line Phases, Quick Fixes, Line ↔ ASM/PTX)**:
+  - Added line-level role phase badges (`shared`, `index`, `copy`, `sync`, `branch`, `compute`, `load`, `reduce`) in `pre-ast.mjs` and VS Code (`mouselens.showPhaseBadges` + `mouselens.togglePhaseBadges`).
+  - Added `packages/core/fixes.mjs` for deterministic Hover `Fix:` hints and 1-click VS Code Quick Fix CodeActions (shared tile padding, `__launch_bounds__`, `/fp:fast` toggle).
+  - Preserved source-line mappings (`asmLines`) in MSVC `/FAs` and CUDA `-ptx -lineinfo` (`.loc`) to highlight and auto-scroll matching instructions in the sidebar Micro-Scope as the cursor moves.
+- **External Profiler Overlay & Python Support (`.mouselens/overlay.json`)**:
+  - Added `packages/core/overlay.mjs` + VS Code `FileSystemWatcher` for `.mouselens/overlay.json` Critical-Path gating (`🔥 CRIT` vs `⚪ OFF-CRIT`) across C/C++, CUDA, and Python (`.py`).
+  - Added `packages/core/importers.mjs` and `mouselens import --ncu | --perf | --mousetrap` CLI subcommand (`npm test` 18/18 PASS).
+
 ## [0.2.2] - 2026-12-11
 - **Public Release Stabilization (Tutorial Visualization Scope)**:
   - Hardened `msvc.mjs` toolchain discovery with `INCLUDE`/`LIB` environment guard and direct Visual Studio path fallback (works even when COM/`vswhere.exe` is restricted).
