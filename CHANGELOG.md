@@ -4,6 +4,20 @@ All notable changes to `mouselens` are documented here.
 Package versions (`package.json` & `packages/vscode/package.json`) follow Lockstep SemVer (`0.MINOR.PATCH` pre-1.0).
 `IR_SCHEMA_VERSION` (`packages/core/ir.mjs`) is bumped independently only when the IR schema contract changes.
 
+## [0.4.0] - 2026-12-16
+- **Sprint 1 — Production Reliability & Header/Async Engine (`P0-1..6`, `P1-1`, `P1-2`)**:
+  - **VS Code 0ms Dirty Tracking (`P0-1`)**: Unified `getEffectiveLoops` across decorations, Hover, Quick Fixes, and Micro-Scope so edits/line-shifts update immediately in 0ms and synthetic remark loops remain interactive.
+  - **Clang/GCC DWARF Per-Loop Analysis (`P0-2`, `P0-3`)**: Added `-g1` + DWARF v4/v5 `.file`/`.loc` target-file filtering (`packages/core/adapters/dwarf-asm.mjs`), eliminating system-header line collisions and global `reg-spill` false positives while computing loop-local `stackSpills`, `gatherScatterOps` (x86 & ARM NEON), `arithIntensity`, `guardBranches`, and `asmLines`. Merged multi-line Clang remarks and deduplicated synthetic fallback loops.
+  - **C++ CUDA Name Mangling (`P0-4`)**: Matched non-`extern "C"` C++ & templated CUDA kernels via exact → `.file`/`.loc` overlap → Itanium mangling token.
+  - **`.h/.hpp/.cuh` Host-TU Borrowing & `@response.rsp` (`P1-1`)**: Expanded `@response.rsp` files recursively, preserved ISA/CUDA flags, and borrowed host `.cpp`/`.cu` TUs with a shadow include dir for unsaved header buffers.
+  - **Non-Blocking Async Compilation (`P1-2`)**: Added `analyzePostAsync` with `AbortController` cancellation, `Promise.all` CPU profile parallelism, single-pass `nvcc -ptx -lineinfo` + `ptxas -v`, and VS Code spinning status indicator.
+  - **Full `mousetrap --json` Support & Cross-Platform Tests (`P0-5`, `P0-6`)**: Parsed all real `mousetrap` modes (`python`/`run`, `static`, `cuda`/`ncu`), wired CLI `sourcePath`, and replaced PowerShell VSIX extraction with pure-Node `zlib.inflateRawSync`.
+- **Sprint 2 — Dynamic Hardware Baselines & Focus Workflows (`P1-3`, `P1-4`, `P2-1..4`)**:
+  - **Dynamic `idealLanes` & Modern GPU Specs (`P1-3`)**: Added `computeIdealLanes` (NEON `4/4`, AVX2 `double` `4/4`, AVX2 `float` `8/8`, AVX-512 `16/16`), `CUDA_SM_SPECS` (`sm_75`..`sm_90`), FP16/BF16 shared tiles, and PTX `mma.sync`/`wgmma`/`cp.async`/`ld.global.v4` recognition.
+  - **Modern C++ `PRE` Scanner (`P1-4`)**: Extended `pre-ast.mjs` to match `template<...>`, `ClassName::method(...) const noexcept`, `constexpr`, `[[nodiscard]]`, and `auto fn(...) -> Ret`.
+  - **Pin Baseline from Git HEAD & 3-Axis Ghost Markers (`P2-1`, `P2-2`)**: Added `mouselens.pinBaselineFromGitHead` (`workspaceState`-persisted) and Before→After vertical ghost markers (`|`) + delta bridges on all 3 hardware baseline gauges in both Hover SVG and Micro-Scope Canvas.
+  - **Cursor Focus Lens & Python Runtime Hover (`P2-3`, `P2-4`)**: Upgraded phase badges to `mouselens.phaseBadgesMode` (default `"activeLoopOnly"`), added `±20`-line overlay drift re-anchoring, Python/overlay 3-axis Runtime Hover SVG, and 1-click `mouselens.importReport` command (`npm test` 31 pass / 0 fail).
+
 ## [0.3.0] - 2026-12-16
 - **Real Repository Support (`compile_commands.json` + Clang/GCC Adapters)**:
   - Added `packages/core/compile-db.mjs` to auto-discover `compile_commands.json` and inherit `-I`, `-isystem`, `-D`, `-std=`, and `--cuda-gpu-arch=` flags for real multi-header C++/CUDA repositories.

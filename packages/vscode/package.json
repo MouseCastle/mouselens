@@ -2,7 +2,7 @@
   "name": "mouselens-vscode",
   "displayName": "mouselens",
   "description": "Code-to-hardware visual execution inspector: mechanical PRE (AST) vs POST (MSVC AVX2 / CUDA nvcc) hover SVG & 3-axis baseline micro-scope.",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "publisher": "mousecastle",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -53,13 +53,24 @@
         "icon": "$(pin)"
       },
       {
+        "command": "mouselens.pinBaselineFromGitHead",
+        "title": "Pin Baseline from Git HEAD",
+        "category": "mouselens",
+        "icon": "$(git-compare)"
+      },
+      {
         "command": "mouselens.clearBaseline",
         "title": "Clear Pinned Baseline",
         "category": "mouselens"
       },
       {
         "command": "mouselens.togglePhaseBadges",
-        "title": "Toggle Line-Level Phase Badges (shared/index/copy/compute)",
+        "title": "Cycle Phase Badges Mode (activeLoopOnly / all / warningsOnly / off)",
+        "category": "mouselens"
+      },
+      {
+        "command": "mouselens.importReport",
+        "title": "Import Profiler Report (ncu / perf / mousetrap -> overlay.json)",
         "category": "mouselens"
       }
     ],
@@ -80,6 +91,11 @@
         },
         {
           "command": "mouselens.pinBaseline",
+          "when": "editorLangId == c || editorLangId == cpp || editorLangId == cuda-cpp",
+          "group": "navigation"
+        },
+        {
+          "command": "mouselens.pinBaselineFromGitHead",
           "when": "editorLangId == c || editorLangId == cpp || editorLangId == cuda-cpp",
           "group": "navigation"
         }
@@ -143,10 +159,21 @@
           "default": false,
           "description": "Automatically re-compile and refresh POST observations when saving a C/C++/CUDA file."
         },
+        "mouselens.phaseBadgesMode": {
+          "type": "string",
+          "enum": [
+            "activeLoopOnly",
+            "all",
+            "warningsOnly",
+            "off"
+          ],
+          "default": "activeLoopOnly",
+          "description": "Controls line-level role badges (shared/index/copy/sync/compute): 'activeLoopOnly' expands only the loop/kernel containing the cursor."
+        },
         "mouselens.showPhaseBadges": {
           "type": "boolean",
           "default": true,
-          "description": "Show subtle line-level role badges (shared, index, copy, sync, compute, branch) inside CUDA kernels and CPU loops."
+          "description": "Legacy toggle (when false, forces phaseBadgesMode to 'off'). Prefer mouselens.phaseBadgesMode."
         }
       }
     },

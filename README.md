@@ -4,13 +4,12 @@
 
 `mouselens` brings **Compiler Explorer + Nsight/perf + Before/After Optimization Diff** directly into the editor without leaving your code. It contrasts what a loop **mechanically implies before compilation** (`PRE`, 0 ms) against what the compiler **actually emitted** (`POST`: MSVC, Clang, GCC, CUDA `nvcc`), overlays real runtime profiler data (`.mouselens/overlay.json`), and tracks **Before/After Baseline Deltas** (`⚡ Δ 1×→8× · regs 54→36 · spill 24B→0B` / `⚠ REGRESSION`).
 
-## Key Capabilities (v0.3.0)
-- **Real Repository Support (`compile_commands.json` + Multi-Compiler)**: Auto-discovers CMake/Ninja/Bear `compile_commands.json` to inherit `-I`, `-isystem`, `-D`, `-std=`, and `--cuda-gpu-arch=`, and dispatches across **MSVC** (Windows AVX2), **Clang** (`-Rpass=loop-vectorize`, Linux/macOS/Windows), **GCC** (`-fopt-info-vec-all`), and **CUDA `nvcc/ptxas`**.
-- **Pin Baseline & Inline Delta (`📌 Pin Baseline`)**: Pin the current compiled snapshot before refactoring or applying an AI agent patch, then inspect inline Before/After deltas and automatic regression alerts (`⚠ REGRESSION`) on recompile.
-- **Line-Level Role Phases & Deterministic Quick Fixes**: Highlights `shared`, `index`, `copy`, `sync`, `branch`, `compute`, `load`, and `reduce` lines inside kernels/loops, and offers 1-click VS Code Quick Fixes (`Ctrl+.`) for compiler/AST-proven fixes (e.g., `[32][32] → [32][33]` shared padding, `__launch_bounds__`, `/fp:fast` toggle).
-- **Cursor-Synced ASM/PTX Line Highlighting**: Preserves MSVC `/FAs` and CUDA `-lineinfo` `.loc` source mappings so moving the cursor highlights and scrolls to the exact emitted instructions in the sidebar Micro-Scope.
-- **External Profiler Overlay & Python Support (`.mouselens/overlay.json`)**: Watches `.mouselens/overlay.json` (imported via `mouselens import --ncu | --perf | --mousetrap`) for Critical-Path gating (`🔥 CRIT` vs `⚪ OFF-CRIT · skip opt`) across C/C++, CUDA, and Python (`.py`).
-- **POST-Line Source-of-Truth Fallback**: Even when static `pre-ast` misses modern C++ syntax (trailing returns, lambdas, macros), compiler remarks still synthesize line-anchored POST badges.
+## Key Capabilities (v0.4.0)
+- **Real Repository & Header Support (`compile_commands.json` + `@response.rsp` + `.h/.hpp/.cuh` Host TU)**: Auto-discovers CMake/Ninja/Bear `compile_commands.json`, recursively expands `@response.rsp` files, borrows host `.cpp`/`.cu` TU contexts with shadow include dirs for unsaved `.h`/`.hpp`/`.cuh` headers, and dispatches asynchronously across **MSVC**, **Clang** (`-g1 -Rpass`), **GCC** (`-g1 -fopt-info-vec-all`), and single-pass **CUDA `nvcc -ptx` + `ptxas -v`** (with C++ name-mangled & TensorCore/FP16/SM75–90 support).
+- **Pin Baseline (Manual & Git HEAD) + 3-Axis Ghost Markers**: Pin the current snapshot (`📌`) or compile directly from `git show HEAD:<file>` (`mouselens.pinBaselineFromGitHead`, persisted in `workspaceState`), inspect inline deltas (`⚡ Δ 1×→8× · regs 54→36 · spill 24B→0B` / `⚠ REGRESSION`), and see Before→After vertical ghost markers (`|`) on all 3 hardware baseline gauges.
+- **Cursor-Focus Phase Lens (`activeLoopOnly`) & Deterministic Quick Fixes**: Defaults `mouselens.phaseBadgesMode` to `"activeLoopOnly"` so inner `shared`/`index`/`copy`/`sync`/`compute` badges expand only inside the cursor's active loop/kernel, with 1-click Quick Fixes (`Ctrl+.`) and cursor-synced ASM/PTX line highlighting.
+- **Dynamic Hardware Peak Baselines**: Adapts SIMD peak lanes dynamically (`NEON 4/4`, `AVX2 fp64 4/4`, `AVX2 fp32 8/8`, `AVX-512 16/16`) and modern CUDA SM ceilings (`sm_75` through `sm_90` Hopper H100).
+- **External Profiler Overlay, ±20 Drift Tracking & Python Runtime Hover SVG**: Watches `.mouselens/overlay.json` (imported via CLI or 1-click `mouselens.importReport` for `ncu`, `perf`, and all `mousetrap --json` modes), re-anchors drifted lines within `±20` lines, and renders a 3-axis Runtime Hover SVG on `.py` and overlay lines.
 
 ## Architecture
 
@@ -70,7 +69,7 @@ npm run serve:cuda
 npm run package:vsix
 
 # Install into your local VS Code
-code --install-extension dist/mouselens-vscode-0.3.0.vsix
+code --install-extension dist/mouselens-vscode-0.4.0.vsix
 ```
 
 - **Shortcuts & Commands**:
