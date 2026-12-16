@@ -1161,4 +1161,24 @@ describe('mouselens Sprint 2 · Dynamic Baselines, Modern C++/GPU, Ghost Markers
     const pyUri = renderOverlayHoverSvgDataUri({ entry: reanchored[0], source: 'mousetrap' });
     assert.ok(pyUri.startsWith('data:image/svg+xml;base64,'));
   });
+
+  it('v0.4.1 polish: AVX-512 SVG font-size, overlay detail ellipsis, Git HEAD baselineSource preservation, and FP16/BF16 Quick Fix regex', () => {
+    const avx512Svg = renderHoverSvg({
+      pre: { shape: 'map', dims: 1, strideElems: 1, strideBytes: 4, elemBytes: 4 },
+      post: { lanes: 16, regBits: 512, cacheUtil: 1, strideElems: 1, stepBytes: 4, bottleneck: { primary: 'mem-bw', arithIntensity: 0.25 } },
+      hardware: TARGET_PROFILES['cpu-x86-avx512']
+    });
+    assert.match(avx512Svg, /font-size="7\.4"[^>]*>avx-512<\/text>/);
+
+    const longDetail = 'Replace scalar .item() synchronization with async tensor accumulation across gradient steps';
+    const truncSvg = renderOverlayHoverSvg({
+      entry: { file: 'train.py', line: 10, pctTime: 50, critical: true, tag: 'sync stall', detail: longDetail },
+      source: 'mousetrap'
+    });
+    assert.match(truncSvg, /Fix: [^<]+…<\/text>/);
+
+    const extSrc = fs.readFileSync(path.join(ROOT, 'packages', 'vscode', 'src', 'extension.js'), 'utf8');
+    assert.match(extSrc, /baselineSource:\s*prev\.baselineSource\s*\|\|\s*null/);
+    assert.match(extSrc, /__shared__.*__half.*__nv_bfloat16.*nv_bfloat16/);
+  });
 });

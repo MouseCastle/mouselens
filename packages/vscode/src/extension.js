@@ -499,7 +499,7 @@ async function activate(context) {
             const [sLine, eLine] = st.loop.source.loopLines;
             for (let ln = sLine - 1; ln < Math.min(eLine, doc.lineCount); ln++) {
               const lineText = doc.lineAt(ln).text;
-              const re = new RegExp(`(__shared__\\s+(?:float|double|int)\\s+[A-Za-z_]\\w*\\s*\\[\\s*\\d+\\s*\\]\\s*\\[\\s*)(${f.fromCols})(\\s*\\])`);
+              const re = new RegExp(`(__shared__\\s+(?:float|double|int|half|__half|__nv_bfloat16|nv_bfloat16|uint16_t|int16_t)\\s+[A-Za-z_]\\w*\\s*\\[\\s*\\d+\\s*\\]\\s*\\[\\s*)(${f.fromCols})(\\s*\\])`);
               const m = lineText.match(re);
               if (m) {
                 const action = new vscode.CodeAction(`mouselens: ${f.title}`, vscode.CodeActionKind.QuickFix);
@@ -729,12 +729,13 @@ async function activate(context) {
         signal: ctrl.signal
       });
       if (ctrl.signal.aborted) return;
-      const prev = docCache.get(docKey) || { baselineIr: null };
+      const prev = docCache.get(docKey) || { baselineIr: null, baselineSource: null };
       const latestText = ed.document.getText();
       docCache.set(docKey, {
         pre: core.analyzePre(latestText, { fileName }),
         compiledIr: ir,
-        baselineIr: prev.baselineIr || null
+        baselineIr: prev.baselineIr || null,
+        baselineSource: prev.baselineSource || null
       });
       updateDecorations(ed);
       pushToScopeWebview(ed);

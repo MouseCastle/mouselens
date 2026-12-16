@@ -311,7 +311,7 @@ export function renderHoverSvg({ pre, post = null, basePost = null, hardware = n
     const bankX = lx + (tw - dotGap * (idealLanes - 1)) / 2;
     const rOn = idealLanes > 8 ? 3.5 : 5;
     const rOff = idealLanes > 8 ? 2.5 : 3.5;
-    els.push(`<text x="${lx - 5}" y="${midY + 3}" font-family="ui-monospace,Consolas,monospace" font-size="8.2" font-weight="700" fill="${pal.muted}" text-anchor="end">${escXml(isaLabel.toLowerCase())}</text>`);
+    els.push(`<text x="${lx - 5}" y="${midY + 3}" font-family="ui-monospace,Consolas,monospace" font-size="${isaLabel.length > 5 ? '7.4' : '8.2'}" font-weight="700" fill="${pal.muted}" text-anchor="end">${escXml(isaLabel.toLowerCase())}</text>`);
     for (let i = 0; i < idealLanes; i++) {
       const cx = (bankX + i * dotGap).toFixed(1);
       if (i < lanes) {
@@ -432,7 +432,8 @@ export function renderOverlayHoverSvg({ entry, source = 'overlay', dark = false 
   ], pal);
 
   if (detail) {
-    els.push(`<text x="14" y="102" font-family="ui-monospace,Consolas,monospace" font-size="8.2" fill="${pal.blue}">Fix: ${escXml(detail.slice(0, 58))}</text>`);
+    const clipped = detail.length > 58 ? `${detail.slice(0, 57).trimEnd()}…` : detail;
+    els.push(`<text x="14" y="102" font-family="ui-monospace,Consolas,monospace" font-size="8.2" fill="${pal.blue}">Fix: ${escXml(clipped)}</text>`);
   }
 
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">${els.join('')}</svg>`;

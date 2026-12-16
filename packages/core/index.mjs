@@ -219,28 +219,28 @@ function appendSyntheticRemarkLoops(pre, loops, builds, resolvedProfiles, adapte
 }
 
 /**
- * Prepares temp compilation inputs, supporting:
- *   1. `#line 1 "<targetFile>"` injection so unsaved temp buffers preserve exact original filename & lines.
+ * Prepares temp compilation inputs:
+ *   1. Writes raw source buffer to `tempSrc` (no `#line 1` virtual paths, avoiding Clang `-Rpass`
+ *      SourceManager fallback bugs while preserving 1:1 line numbers and relative `#include` via `-iquote`/`-I`).
  *   2. Shadow include dir for `.h`/`.hpp`/`.cuh` headers so borrowed host TUs see unsaved header edits.
  */
-function prepareCompileInputs({ pre, dir, fileName, sourcePath, workspaceRoot, compileCtx, useLineDirective = true }) {
+function prepareCompileInputs({ pre, dir, fileName, sourcePath, workspaceRoot, compileCtx }) {
   const isHeader = isHeaderFile(sourcePath || fileName);
   const absSource = sourcePath ? path.resolve(sourcePath) : null;
   const sourceDir = absSource && fs.existsSync(path.dirname(absSource)) ? path.dirname(absSource) : null;
   const targetFile = absSource || fileName;
-  const lineHeader = useLineDirective ? buildLineDirective(targetFile) : '';
 
   if (!isHeader) {
     const defaultBase = pre.targetKind === 'gpu' ? 'kernels.cu' : 'kernels.cpp';
     const tempSrc = path.join(dir, path.basename(fileName || defaultBase));
-    fs.writeFileSync(tempSrc, lineHeader + pre.sourceCode, 'utf8');
+    fs.writeFileSync(tempSrc, pre.sourceCode, 'utf8');
     return {
       isHeader: false,
       compileSrc: tempSrc,
       fallbackHostSrc: null,
       shadowIncludeDirs: [],
       sourceDir,
-      targetFile
+      targetFile: [targetFile, tempSrc]
     };
   }
 
@@ -248,7 +248,7 @@ function prepareCompileInputs({ pre, dir, fileName, sourcePath, workspaceRoot, c
   const shadowDir = path.join(dir, 'shadow_inc');
   fs.mkdirSync(shadowDir, { recursive: true });
   const headerBase = path.basename(absSource || fileName);
-  const shadowedContent = lineHeader + pre.sourceCode;
+  const shadowedContent = pre.sourceCode;
   const primaryShadowPath = path.join(shadowDir, headerBase);
   fs.writeFileSync(primaryShadowPath, shadowedContent, 'utf8');
 
@@ -336,10 +336,7 @@ export function analyzePost(srcText, {
   const adapter = pre.targetKind === 'gpu'
     ? 'cuda'
     : selectCpuAdapter({ compiler, compileCtx, msvcPath, clangPath, gccPath });
-  const prep = prepareCompileInputs({
-    pre, dir, fileName, sourcePath, workspaceRoot, compileCtx,
-    useLineDirective: adapter !== 'msvc'
-  });
+  const prep = prepareCompileInputs({ pre, dir, fileName, sourcePath, workspaceRoot, compileCtx });
 
   try {
     if (pre.targetKind === 'gpu') {
@@ -473,10 +470,7 @@ export async function analyzePostAsync(srcText, {
   const adapter = pre.targetKind === 'gpu'
     ? 'cuda'
     : selectCpuAdapter({ compiler, compileCtx, msvcPath, clangPath, gccPath });
-  const prep = prepareCompileInputs({
-    pre, dir, fileName, sourcePath, workspaceRoot, compileCtx,
-    useLineDirective: adapter !== 'msvc'
-  });
+  const prep = prepareCompileInputs({ pre, dir, fileName, sourcePath, workspaceRoot, compileCtx });
 
   try {
     if (pre.targetKind === 'gpu') {
