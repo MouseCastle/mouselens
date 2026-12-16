@@ -23,6 +23,77 @@ function resolveRuntimePaths(baseDir = __dirname) {
   };
 }
 
+/**
+ * Single source of truth for effective loops in an editor document:
+ *   1. Always starts from `entry.pre.loops` (guarantees 0ms line tracking & `loopHash` dirty detection).
+ *   2. Merges `syntheticFromRemark: true` loops from `entry.compiledIr.loops` only when they do not
+ *      overlap `entry.pre.loops` AND the current document line still matches the remark snippet.
+ */
+function getEffectiveLoops(entry, docText = null) {
+  if (!entry || !entry.pre) return [];
+  const preLoops = Array.isArray(entry.pre.loops) ? entry.pre.loops : [];
+  if (!entry.compiledIr || !Array.isArray(entry.compiledIr.loops)) return preLoops;
+
+  const srcText = docText !== null ? String(docText) : String(entry.pre.sourceCode || '');
+  const srcLines = srcText.replace(/\r\n/g, '\n').split('\n');
+  const merged = [...preLoops];
+
+  for (const cl of entry.compiledIr.loops) {
+    if (!cl || !cl.syntheticFromRemark) continue;
+    const [sStart, sEnd] = cl.source?.loopLines || [0, 0];
+    const overlapsPre = preLoops.some(pl => {
+      const [pStart, pEnd] = pl.source?.loopLines || [0, 0];
+      return sStart <= pEnd && sEnd >= pStart;
+    });
+    if (overlapsPre) continue;
+
+    const curLineText = (srcLines[(cl.source?.innerLoopLine || 1) - 1] || '').trim();
+    const expectedSnippet = String(cl.source?.snippet || '').trim();
+    if (expectedSnippet && curLineText !== expectedSnippet) continue;
+
+    merged.push(cl);
+  }
+  return merged;
+}
+
+function resolveLoopStateFor(entry, loop, { activeProfile = 'precise', cudaArch = 'sm_86', core = null } = {}) {
+  const compiled = entry.compiledIr
+    ? entry.compiledIr.loops.find(l => l.id === loop.id || (l.fnName === loop.fnName && l.loopIndex === loop.loopIndex))
+    : null;
+  const dirty = !compiled
+    || compiled.loopHash !== loop.loopHash
+    || compiled.sourceHash !== loop.sourceHash
+    || (compiled.source?.innerLoopLine !== loop.source?.innerLoopLine);
+  const targetKind = loop.targetKind || (entry.pre && entry.pre.targetKind) || 'cpu';
+  let post = null;
+  if (compiled && compiled.postCompile) {
+    post = targetKind === 'gpu'
+      ? compiled.postCompile[Object.keys(compiled.postCompile)[0]]
+      : compiled.postCompile[activeProfile];
+  }
+  let delta = null;
+  if (core && entry.baselineIr && post && !dirty) {
+    const baseLoop = core.findMatchingBaselineLoop(entry.baselineIr, loop);
+    const basePost = baseLoop && baseLoop.postCompile
+      ? (targetKind === 'gpu'
+        ? baseLoop.postCompile[Object.keys(baseLoop.postCompile)[0]]
+        : baseLoop.postCompile[activeProfile])
+      : null;
+    if (basePost) delta = core.computePostDelta(basePost, post, targetKind);
+  }
+  return {
+    id: loop.id,
+    targetKind,
+    loop,
+    pre: loop.preCompile,
+    post,
+    delta,
+    hasBaseline: Boolean(entry.baselineIr),
+    dirty,
+    gpuArch: (entry.compiledIr && entry.compiledIr.targetKind === 'gpu' && entry.compiledIr.profiles[0]) || cudaArch
+  };
+}
+
 async function activate(context) {
   const vscode = require('vscode');
   const runtime = resolveRuntimePaths(__dirname);
@@ -115,44 +186,18 @@ async function activate(context) {
   }
 
   function resolveLoopState(entry, loop) {
-    const compiled = entry.compiledIr
-      ? entry.compiledIr.loops.find(l => l.id === loop.id || (l.fnName === loop.fnName && l.loopIndex === loop.loopIndex))
-      : null;
-    const dirty = !compiled || compiled.loopHash !== loop.loopHash || compiled.sourceHash !== loop.sourceHash;
-    const targetKind = loop.targetKind || (entry.pre && entry.pre.targetKind) || 'cpu';
-    let post = null;
-    if (compiled && compiled.postCompile) {
-      post = targetKind === 'gpu'
-        ? compiled.postCompile[Object.keys(compiled.postCompile)[0]]
-        : compiled.postCompile[activeProfile];
-    }
-    let delta = null;
-    if (entry.baselineIr && post && !dirty) {
-      const baseLoop = core.findMatchingBaselineLoop(entry.baselineIr, loop);
-      const basePost = baseLoop && baseLoop.postCompile
-        ? (targetKind === 'gpu'
-          ? baseLoop.postCompile[Object.keys(baseLoop.postCompile)[0]]
-          : baseLoop.postCompile[activeProfile])
-        : null;
-      if (basePost) delta = core.computePostDelta(basePost, post, targetKind);
-    }
-    return {
-      id: loop.id,
-      targetKind,
-      loop,
-      pre: loop.preCompile,
-      post,
-      delta,
-      hasBaseline: Boolean(entry.baselineIr),
-      dirty,
-      gpuArch: (entry.compiledIr && entry.compiledIr.targetKind === 'gpu' && entry.compiledIr.profiles[0]) || getConfig().cudaArch
-    };
+    return resolveLoopStateFor(entry, loop, {
+      activeProfile,
+      cudaArch: getConfig().cudaArch,
+      core
+    });
   }
 
   function findLoopAtLine(doc, line1Based) {
     const entry = docCache.get(doc.uri.toString()) || refreshPre(doc);
     if (!entry || !entry.pre) return null;
-    const found = entry.pre.loops.find(l => line1Based >= l.source.loopLines[0] && line1Based <= l.source.loopLines[1]);
+    const loops = getEffectiveLoops(entry, doc.getText());
+    const found = loops.find(l => line1Based >= l.source.loopLines[0] && line1Based <= l.source.loopLines[1]);
     return found ? resolveLoopState(entry, found) : null;
   }
 
@@ -191,7 +236,7 @@ async function activate(context) {
     if (!entry || !entry.pre) return;
 
     const decoratedLines = new Set();
-    const loopsToRender = entry.compiledIr ? entry.compiledIr.loops : entry.pre.loops;
+    const loopsToRender = getEffectiveLoops(entry, editor.document.getText());
     for (const loop of loopsToRender) {
       const st = resolveLoopState(entry, loop);
       const lnIdx = Math.max(0, Math.min(loop.source.innerLoopLine - 1, editor.document.lineCount - 1));
@@ -530,9 +575,17 @@ async function activate(context) {
     }
   });
 
-  // 3. Commands: Compile Current File & Toggle CPU Profile
+  // 3. Commands: Non-blocking Cancellable Compile Current File & Toggle CPU Profile
+  const activeCompiles = new Map();
+
   async function compileEditor(ed) {
     if (!ed || !isSupportedDoc(ed.document)) return;
+    const docKey = ed.document.uri.toString();
+    const prevCtrl = activeCompiles.get(docKey);
+    if (prevCtrl) prevCtrl.abort();
+    const ctrl = new AbortController();
+    activeCompiles.set(docKey, ctrl);
+
     const cfg = getConfig();
     const sourcePath = ed.document.fileName || '';
     const fileName = path.basename(sourcePath || 'file.cpp');
@@ -540,8 +593,9 @@ async function activate(context) {
     const workspaceRoot = wsFolder ? wsFolder.uri.fsPath : null;
     const text = ed.document.getText();
     const t0 = Date.now();
+    const spinner = vscode.window.setStatusBarMessage(`$(sync~spin) mouselens: compiling ${fileName}...`);
     try {
-      const ir = core.analyzePost(text, {
+      const ir = await core.analyzePostAsync(text, {
         fileName,
         sourcePath,
         workspaceRoot,
@@ -551,11 +605,14 @@ async function activate(context) {
         msvcPath: cfg.msvcPath,
         clangPath: cfg.clangPath,
         gccPath: cfg.gccPath,
-        nvccPath: cfg.nvccPath
+        nvccPath: cfg.nvccPath,
+        signal: ctrl.signal
       });
-      const prev = docCache.get(ed.document.uri.toString()) || { baselineIr: null };
-      docCache.set(ed.document.uri.toString(), {
-        pre: core.analyzePre(text, { fileName }),
+      if (ctrl.signal.aborted) return;
+      const prev = docCache.get(docKey) || { baselineIr: null };
+      const latestText = ed.document.getText();
+      docCache.set(docKey, {
+        pre: core.analyzePre(latestText, { fileName }),
         compiledIr: ir,
         baselineIr: prev.baselineIr || null
       });
@@ -563,13 +620,17 @@ async function activate(context) {
       pushToScopeWebview(ed);
       const elapsed = Date.now() - t0;
       const label = ir.targetKind === 'gpu' ? `CUDA ${ir.profiles[0]}` : `${ir.adapter || 'cpu'}:${activeProfile}`;
-      const dbTag = ir.compileCommandsUsed ? ' [compile_commands.json]' : '';
+      const dbTag = ir.compileCommandsUsed ? (ir.borrowedFromHostTu ? ' [header→host TU]' : ' [compile_commands.json]') : '';
       output.appendLine(`[${new Date().toISOString()}] Compiled ${fileName} (${ir.loops.length} ${ir.targetKind === 'gpu' ? 'kernels' : 'loops'}, ${label}${dbTag}) in ${elapsed}ms [${runtime.mode}]`);
       vscode.window.setStatusBarMessage(`mouselens: compiled ${ir.loops.length} ${ir.targetKind === 'gpu' ? 'kernels' : 'loops'} (${label}${dbTag}, ${elapsed}ms)`, 3500);
     } catch (err) {
+      if (core.isAbortError(err)) return;
       const msg = String(err.message || err);
       output.appendLine(`[${new Date().toISOString()}] ERROR (${fileName}): ${msg}`);
       vscode.window.showErrorMessage(`mouselens compile error: ${msg.slice(0, 200)}`);
+    } finally {
+      spinner.dispose();
+      if (activeCompiles.get(docKey) === ctrl) activeCompiles.delete(docKey);
     }
   }
 
@@ -660,4 +721,4 @@ async function activate(context) {
 
 function deactivate() {}
 
-module.exports = { activate, deactivate, resolveRuntimePaths };
+module.exports = { activate, deactivate, resolveRuntimePaths, getEffectiveLoops, resolveLoopStateFor };

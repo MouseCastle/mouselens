@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { analyzePre, analyzePost, parseNcuCsv, parsePerfReport, parseMousetrapReport, writeOverlayJson } from '../core/index.mjs';
+import { analyzePre, analyzePost, analyzePostAsync, parseNcuCsv, parsePerfReport, parseMousetrapReport, writeOverlayJson } from '../core/index.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const VIZ_JS_PATH = path.resolve(__dirname, '../viz/micro-scope.js');
@@ -19,6 +19,9 @@ export function buildStandaloneHtml(initialIr) {
   const vizJs = fs.readFileSync(VIZ_JS_PATH, 'utf8').replace(/<\/script/gi, '<\\/script');
   const safeJson = obj => JSON.stringify(obj).replace(/</g, '\\u003c');
   const isGpu = initialIr.targetKind === 'gpu';
+  const adapterLabel = isGpu
+    ? `CUDA nvcc (${(initialIr.profiles && initialIr.profiles[0]) || 'sm_86'})`
+    : String(initialIr.adapter || 'cpu').toUpperCase();
 
   return `<!DOCTYPE html>
 <html lang="en" data-theme="light">
@@ -108,18 +111,18 @@ export function buildStandaloneHtml(initialIr) {
 </head>
 <body>
 <header class="topbar">
-  <div><span class="brand">mouselens</span><span class="hint">edit → live PRE · Ctrl+Enter → real ${isGpu ? 'CUDA nvcc' : 'MSVC'} POST</span></div>
+  <div><span class="brand">mouselens</span><span class="hint">edit → live PRE · Ctrl+Enter → real ${adapterLabel} POST</span></div>
   <div class="controls">
-    ${isGpu ? '<span class="pill ok">nvcc sm_86</span>' : `<div class="seg">
-      <button type="button" class="seg-btn active" data-profile="precise">/fp:precise</button>
-      <button type="button" class="seg-btn" data-profile="fast">/fp:fast</button>
+    ${isGpu ? `<span class="pill ok">${adapterLabel}</span>` : `<div class="seg">
+      <button type="button" class="seg-btn active" data-profile="precise">precise</button>
+      <button type="button" class="seg-btn" data-profile="fast">fast</button>
     </div>`}
     <button type="button" class="btn cta" id="compileBtn">⚡ Compile</button>
     <button type="button" class="btn" id="themeBtn">Light</button>
   </div>
 </header>
 <main class="shell">
-  <div class="tab"><span>${initialIr.sourceFile}</span><span class="status ok" id="statusEl">${isGpu ? 'CUDA nvcc synced' : 'MSVC synced'}</span></div>
+  <div class="tab"><span>${initialIr.sourceFile}</span><span class="status ok" id="statusEl">${adapterLabel} synced</span></div>
   <div class="body">
     <textarea id="codeEd" spellcheck="false"></textarea>
     <aside class="loop-list" id="loopList"></aside>
@@ -300,7 +303,7 @@ export function buildStandaloneHtml(initialIr) {
     compiledIr = data.ir;
     livePre = null;
     statusEl.className = 'status ok';
-    statusEl.textContent = 'Compiled OK (' + data.elapsedMs + 'ms)';
+    statusEl.textContent = (compiledIr.adapter ? compiledIr.adapter.toUpperCase() : 'POST') + ' compiled (' + data.elapsedMs + 'ms)';
     renderList();
     if (activeId) { simTime = 0; syncTip(); }
   }
@@ -333,10 +336,10 @@ export function buildStandaloneHtml(initialIr) {
 </html>`;
 }
 
-export function startServer(filePath, port = 4173) {
+export async function startServer(filePath, port = 4173) {
   const absFile = path.resolve(filePath);
   const src = fs.readFileSync(absFile, 'utf8');
-  const initialIr = analyzePost(src, { fileName: path.basename(absFile) });
+  const initialIr = await analyzePostAsync(src, { fileName: path.basename(absFile), sourcePath: absFile });
   const pageHtml = buildStandaloneHtml(initialIr);
 
   const server = http.createServer((req, res) => {
@@ -348,7 +351,7 @@ export function startServer(filePath, port = 4173) {
     if (req.method === 'POST' && (req.url === '/api/pre' || req.url === '/api/compile')) {
       let body = '';
       req.on('data', ch => { body += ch; });
-      req.on('end', () => {
+      req.on('end', async () => {
         try {
           const { code } = JSON.parse(body || '{}');
           if (req.url === '/api/pre') {
@@ -358,7 +361,7 @@ export function startServer(filePath, port = 4173) {
             return;
           }
           const t0 = Date.now();
-          const ir = analyzePost(code, { fileName: path.basename(absFile) });
+          const ir = await analyzePostAsync(code, { fileName: path.basename(absFile), sourcePath: absFile });
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ir, elapsedMs: Date.now() - t0 }));
         } catch (err) {
@@ -421,7 +424,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
   const absFile = path.resolve(fileArg);
   if (cmd === 'analyze') {
     const src = fs.readFileSync(absFile, 'utf8');
-    const ir = analyzePost(src, { fileName: path.basename(absFile) });
+    const ir = analyzePost(src, { fileName: path.basename(absFile), sourcePath: absFile });
     if (rest.includes('--json')) {
       console.log(JSON.stringify(ir, null, 2));
     } else if (ir.targetKind === 'gpu') {

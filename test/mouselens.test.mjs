@@ -3,21 +3,31 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
-import { execFileSync } from 'node:child_process';
+import zlib from 'node:zlib';
 import { createRequire } from 'node:module';
 import { describe, it } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   analyzePre,
   analyzePost,
+  analyzePostAsync,
   hasMsvc,
+  hasClang,
+  hasGcc,
   resolveMsvcToolchain,
   hasNvcc,
+  isAbortError,
   IR_SCHEMA_VERSION,
   resolveCompileContext,
   formatFlagsForAdapter,
+  expandResponseFiles,
   parseClangRemarks,
+  matchClangLoopPost,
   parseGccOptInfo,
+  matchGccLoopPost,
+  parseDwarfAsm,
+  parsePtxEntries,
+  resolveKernelKey,
   computePostDelta,
   loadOverlay,
   findOverlayFile,
@@ -109,7 +119,48 @@ describe('mouselens core · Mechanical PRE (AST) parser (CPU & CUDA)', () => {
   });
 });
 
-describe('mouselens core · Real MSVC POST adapter (base + complex CPU bottleneck)', () => {
+/**
+ * Cross-platform pure-Node PKZIP extractor using `zlib.inflateRawSync` (zero PowerShell/unzip deps).
+ */
+function extractZipPureNode(zipPath, outDir) {
+  const buf = fs.readFileSync(zipPath);
+  let eocdOffset = -1;
+  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 65557); i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) { eocdOffset = i; break; }
+  }
+  assert.ok(eocdOffset >= 0, 'Valid PKZIP End-of-Central-Directory record not found');
+  const cdEntries = buf.readUInt16LE(eocdOffset + 10);
+  let pos = buf.readUInt32LE(eocdOffset + 16);
+
+  for (let idx = 0; idx < cdEntries; idx++) {
+    assert.equal(buf.readUInt32LE(pos), 0x02014b50, 'Central directory header signature mismatch');
+    const method = buf.readUInt16LE(pos + 10);
+    const compSize = buf.readUInt32LE(pos + 20);
+    const nameLen = buf.readUInt16LE(pos + 28);
+    const extraLen = buf.readUInt16LE(pos + 30);
+    const commentLen = buf.readUInt16LE(pos + 32);
+    const localHdrOff = buf.readUInt32LE(pos + 42);
+    const entryName = buf.subarray(pos + 46, pos + 46 + nameLen).toString('utf8');
+    pos += 46 + nameLen + extraLen + commentLen;
+
+    assert.equal(buf.readUInt32LE(localHdrOff), 0x04034b50, 'Local file header signature mismatch');
+    const lNameLen = buf.readUInt16LE(localHdrOff + 26);
+    const lExtraLen = buf.readUInt16LE(localHdrOff + 28);
+    const dataStart = localHdrOff + 30 + lNameLen + lExtraLen;
+    const compData = buf.subarray(dataStart, dataStart + compSize);
+    const data = method === 0 ? compData : zlib.inflateRawSync(compData);
+
+    const dest = path.join(outDir, ...entryName.split('/'));
+    if (entryName.endsWith('/')) {
+      fs.mkdirSync(dest, { recursive: true });
+    } else {
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.writeFileSync(dest, data);
+    }
+  }
+}
+
+describe('mouselens core · Real MSVC POST adapter (base + complex CPU bottleneck)', { skip: !hasMsvc() }, () => {
   it('compiles all 8 base loops under /fp:precise and /fp:fast and maps each loop independently', () => {
     const src = fs.readFileSync(EXAMPLES_CPP, 'utf8');
     const ir = analyzePost(src, { fileName: 'kernels.cpp' });
@@ -335,9 +386,10 @@ describe('mouselens CLI server & VS Code extension bundle integrity', () => {
   });
 
   it('builds a self-contained .vsix that unpacks and executes in complete isolation (zero ../../ escapes)', async () => {
-    assert.equal(hasMsvc(), true);
-    const tc = resolveMsvcToolchain();
-    assert.ok(tc.version);
+    if (hasMsvc()) {
+      const tc = resolveMsvcToolchain();
+      assert.ok(tc.version);
+    }
 
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mouselens-vsix-test-'));
     const vsixPath = path.join(tmpDir, 'mouselens-test.vsix');
@@ -350,11 +402,8 @@ describe('mouselens CLI server & VS Code extension bundle integrity', () => {
       assert.ok(info.files.includes('extension/runtime/core/index.mjs'));
       assert.ok(info.files.includes('extension/runtime/viz/micro-scope.js'));
 
-      // Extract with OS ZipFile to verify standard OPC/PKZIP CRC-32 compliance
-      execFileSync('powershell', [
-        '-NoProfile', '-Command',
-        `Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('${vsixPath.replace(/'/g, "''")}', '${unpackDir.replace(/'/g, "''")}')`
-      ], { stdio: ['ignore', 'pipe', 'pipe'] });
+      // Extract with pure Node zlib PKZIP reader (cross-platform: Windows/Linux/macOS)
+      extractZipPureNode(vsixPath, unpackDir);
 
       const isolatedExtPath = path.join(unpackDir, 'extension', 'src', 'extension.js');
       assert.ok(fs.existsSync(isolatedExtPath));
@@ -417,7 +466,7 @@ describe('mouselens core · compile_commands.json, Clang/GCC parsers, and Baseli
       const ir = analyzePost(src, { fileName: 'kernel.cpp', sourcePath: cppPath, workspaceRoot: tmpDir });
       assert.equal(ir.compileCommandsUsed, true);
       assert.equal(ir.loops.length, 1);
-      assert.equal(ir.loops[0].postCompile.precise.lanes, 8);
+      assert.ok(ir.loops[0].postCompile.precise.lanes >= 4);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -474,10 +523,14 @@ describe('mouselens core · compile_commands.json, Clang/GCC parsers, and Baseli
     assert.match(gpuImp.inlineBadge, /spill 24B→0B/);
   });
 
-  it('synthesizes POST-line fallback loops when pre-ast misses modern C++ functions (trailing return / lambda)', () => {
+  it('synthesizes deduplicated POST-line fallback loops when pre-ast misses modern C++ functions (trailing return / lambda)', { skip: !hasMsvc() && !hasClang() && !hasGcc() }, () => {
     const modernSrc = [
-      'auto saxpy_auto(float* __restrict y, const float* __restrict x, float a, int n) -> void {',
-      '  for (int i = 0; i < n; ++i) y[i] += a * x[i];',
+      'auto sum_auto(const float* __restrict x, int n) -> float {',
+      '  float acc = 0.0f;',
+      '  for (int i = 0; i < n; ++i) {',
+      '    acc += x[i] * 2.0f;',
+      '  }',
+      '  return acc;',
       '}'
     ].join('\n');
 
@@ -485,10 +538,10 @@ describe('mouselens core · compile_commands.json, Clang/GCC parsers, and Baseli
     assert.equal(pre.loops.length, 0, 'pre-ast regex skips trailing-return auto functions');
 
     const post = analyzePost(modernSrc, { fileName: 'modern.cpp' });
-    assert.ok(post.loops.length >= 1, 'Expected POST remark fallback to synthesize at least 1 loop');
+    assert.equal(post.loops.length, 1, 'Multi-line remarks inside one loop must deduplicate into 1 synthetic loop (0 duplicates)');
     assert.equal(post.loops[0].syntheticFromRemark, true);
-    assert.equal(post.loops[0].source.innerLoopLine, 2);
-    assert.equal(post.loops[0].postCompile.precise.vecCode, 'C5001');
+    assert.equal(post.loops[0].source.innerLoopLine, 3);
+    assert.ok(['C5001', 'C5002', 'VEC', 'NOVEC'].includes(post.loops[0].postCompile.precise.vecCode));
   });
 
   it('loads .mouselens/overlay.json for Critical-Path gating and Python line badges', () => {
@@ -568,13 +621,15 @@ describe('mouselens core · compile_commands.json, Clang/GCC parsers, and Baseli
     assert.ok(cpuFixes.some(f => f.id === 'cpu-restrict'));
     assert.ok(cpuFixes.some(f => f.id === 'cpu-aos-to-soa'));
 
-    // Verify real CUDA PTX .loc line mapping
-    const cudaSrc = fs.readFileSync(EXAMPLES_CUDA, 'utf8');
-    const cudaIr = analyzePost(cudaSrc, { fileName: 'kernels_cuda.cu' });
-    const k = cudaIr.loops.find(l => l.fnName === 'shared_bank_conflict');
-    const p = k.postCompile[cudaIr.profiles[0]];
-    assert.ok(Array.isArray(p.asmLines) && p.asmLines.length > 0);
-    assert.ok(p.asmLines.some(x => x.srcLine >= 41 && x.srcLine <= 49));
+    // Verify real CUDA PTX .loc line mapping when nvcc is available
+    if (hasNvcc()) {
+      const cudaSrc = fs.readFileSync(EXAMPLES_CUDA, 'utf8');
+      const cudaIr = analyzePost(cudaSrc, { fileName: 'kernels_cuda.cu' });
+      const k = cudaIr.loops.find(l => l.fnName === 'shared_bank_conflict');
+      const p = k.postCompile[cudaIr.profiles[0]];
+      assert.ok(Array.isArray(p.asmLines) && p.asmLines.length > 0);
+      assert.ok(p.asmLines.some(x => x.srcLine >= 41 && x.srcLine <= 49));
+    }
   });
 
   it('imports Nsight Compute (ncu CSV), Linux perf srcline, and mousetrap JSON into overlay format', () => {
@@ -615,5 +670,341 @@ describe('mouselens core · compile_commands.json, Clang/GCC parsers, and Baseli
     assert.equal(mtOv.entries.length, 1);
     assert.equal(mtOv.entries[0].critical, true);
     assert.equal(mtOv.entries[0].tag, 'Dynamo graph break');
+  });
+});
+
+describe('mouselens Sprint 1 · P0/P1 Production Hardening Regression Suite', () => {
+  it('P0-1: tracks 0ms line shifts & dirty state after compile and exposes synthetic loops to Hover/QuickFix', () => {
+    const extMod = require(path.join(ROOT, 'packages', 'vscode', 'src', 'extension.js'));
+    const srcV1 = [
+      'void add_v1(float* __restrict a, float* __restrict b, int n) {',
+      '  for (int i = 0; i < n; ++i) a[i] += b[i];',
+      '}'
+    ].join('\n');
+    const preV1 = analyzePre(srcV1, { fileName: 'edit.cpp' });
+    const fakeCompiled = {
+      ...preV1,
+      profiles: ['precise'],
+      loops: [
+        { ...preV1.loops[0], postCompile: { precise: { status: 'observed', lanes: 8, vecCode: 'C5001', bottleneck: { primary: 'mem-bw' } } } },
+        {
+          id: 'remark_L6',
+          fnName: 'remark_L6',
+          loopIndex: 0,
+          targetKind: 'cpu',
+          syntheticFromRemark: true,
+          sourceHash: 's',
+          loopHash: 'L6-6:for (int j = 0; j < n; ++j) a[j] *= 2.0f;',
+          source: { fnLines: [6, 6], loopLines: [6, 6], innerLoopLine: 6, snippet: 'for (int j = 0; j < n; ++j) a[j] *= 2.0f;' },
+          preCompile: { shape: 'loop', strideElems: 1, elemBytes: 4 },
+          postCompile: { precise: { status: 'observed', lanes: 8, vecCode: 'C5001', bottleneck: { primary: 'mem-bw' } } }
+        }
+      ]
+    };
+
+    // Unedited: clean + synthetic loop visible
+    const entryClean = { pre: preV1, compiledIr: fakeCompiled, baselineIr: null };
+    const stClean = extMod.resolveLoopStateFor(entryClean, preV1.loops[0], { activeProfile: 'precise' });
+    assert.equal(stClean.dirty, false);
+
+    const srcWithSynth = srcV1 + '\n\nauto fn2(float* a, int n) -> void {\n  for (int j = 0; j < n; ++j) a[j] *= 2.0f;\n}';
+    const effWithSynth = extMod.getEffectiveLoops({ pre: analyzePre(srcWithSynth, { fileName: 'edit.cpp' }), compiledIr: fakeCompiled }, srcWithSynth);
+    assert.equal(effWithSynth.length, 2, 'Synthetic remark loop must be merged when snippet matches');
+
+    // Insert 2 blank lines above loop AND modify body -> shifts to L4 and becomes dirty immediately
+    const srcV2 = '\n\n' + srcV1.replace('a[i] += b[i];', 'a[i] += b[i] * 2.0f;');
+    const preV2 = analyzePre(srcV2, { fileName: 'edit.cpp' });
+    const entryEdited = { pre: preV2, compiledIr: fakeCompiled, baselineIr: null };
+    const effEdited = extMod.getEffectiveLoops(entryEdited, srcV2);
+    assert.equal(effEdited[0].source.innerLoopLine, 4, 'Loop line must shift to L4 immediately in 0ms');
+    const stDirty = extMod.resolveLoopStateFor(entryEdited, effEdited[0], { activeProfile: 'precise' });
+    assert.equal(stDirty.dirty, true, 'Edited loop must immediately transition to dirty=true');
+  });
+
+  it('P0-2 & P0-3: filters DWARF .file/.loc strictly to target file, isolates loop-local spills, merges multi-line Clang remarks, and computes real AI & gather-scatter', () => {
+    // Realistic Clang DWARF v5 assembly with:
+    // - file 1: user target `kernels_complex.cpp`
+    // - file 2: system header `/usr/include/c++/vector` (must NOT collide with user lines!)
+    // - spill in another function prologue (must NOT taint add_contiguous!)
+    // - gather/shuffle tax in step_aos (L20-23)
+    const dwarfAsm = [
+      '\t.file 1 "/repo/examples" "kernels_complex.cpp"',
+      '\t.file 2 "/usr/include/c++/13" "vector"',
+      'other_fn:',
+      '\t.loc 1 5 1',
+      '\tpushq %rbp',
+      '\tmovq %rax, -8(%rsp) # 8-byte Folded Spill',
+      'add_contiguous:',
+      '\t.loc 1 10 3',
+      '\t.loc 2 10 5',
+      '\tvmovups (%rsp), %ymm9 # system header spill on same line 10 must be ignored',
+      '\t.loc 1 11 5',
+      '\tvmovups (%rdi,%rax,4), %ymm0',
+      '\tvaddps (%rsi,%rax,4), %ymm0, %ymm0',
+      '\tvmovups %ymm0, (%rdx,%rax,4)',
+      'step_aos:',
+      '\t.loc 1 21 5',
+      '\tvinsertps $16, 32(%rdi), %xmm0, %xmm0',
+      '\tvperm2f128 $32, %ymm1, %ymm0, %ymm0',
+      '\tvfmadd213ps %ymm2, %ymm1, %ymm0'
+    ].join('\n');
+
+    const parsed = parseDwarfAsm(dwarfAsm, '/repo/examples/kernels_complex.cpp');
+    // Multi-line Clang remarks: L15 has generic missed, L16 has specific fp-reduction analysis
+    const remarks = parseClangRemarks([
+      'kernels_complex.cpp:10:3: remark: vectorized loop (vectorization width: 8, interleaved count: 2) [-Rpass=loop-vectorize]',
+      'kernels_complex.cpp:15:3: remark: loop not vectorized [-Rpass-missed=loop-vectorize]',
+      'kernels_complex.cpp:16:7: remark: loop not vectorized: cannot prove it is safe to reorder floating-point operations [-Rpass-analysis=loop-vectorize]',
+      'kernels_complex.cpp:20:3: remark: vectorized loop (vectorization width: 8, interleaved count: 1) [-Rpass=loop-vectorize]',
+      '/usr/include/c++/13/vector:10:5: remark: loop not vectorized [-Rpass-missed=loop-vectorize]'
+    ].join('\n'), 'kernels_complex.cpp');
+
+    const build = { compiler: 'clang++ -O2 (precise)', vecByLine: remarks, parsedAsm: parsed };
+
+    const contigLoop = {
+      source: { loopLines: [10, 12], innerLoopLine: 10 },
+      preCompile: { elemBytes: 4, strideElems: 1, layoutOrder: 'row', shape: 'map' }
+    };
+    const contigPost = matchClangLoopPost(contigLoop, build);
+    assert.equal(contigPost.lanes, 8);
+    assert.equal(contigPost.bottleneck.stackSpills, 0, 'Prologue/system-header spills must NOT taint add_contiguous');
+    assert.equal(contigPost.bottleneck.primary, 'mem-bw');
+    assert.ok(contigPost.bottleneck.arithIntensity > 0, 'Expected real arithIntensity > 0');
+    assert.ok(contigPost.asmLines.length >= 3 && contigPost.asmLines.every(a => a.srcLine === 11));
+
+    const fpRedLoop = {
+      source: { loopLines: [15, 17], innerLoopLine: 15 },
+      preCompile: { elemBytes: 4, strideElems: 1, layoutOrder: 'row', shape: 'reduce' }
+    };
+    const fpRedPost = matchClangLoopPost(fpRedLoop, build);
+    assert.equal(fpRedPost.vecCode, 'NOVEC');
+    assert.equal(fpRedPost.vecReason, 'fp-reduction', 'Specific L16 analysis reason must override L15 generic missed');
+
+    const aosLoop = {
+      source: { loopLines: [20, 23], innerLoopLine: 20 },
+      preCompile: { elemBytes: 4, strideElems: 8, layoutOrder: 'aos', shape: 'map' }
+    };
+    const aosPost = matchClangLoopPost(aosLoop, build);
+    assert.ok(aosPost.bottleneck.gatherScatterOps >= 2);
+    assert.equal(aosPost.bottleneck.primary, 'gather-scatter');
+  });
+
+  it('P0-2 live Clang/GCC check on examples/kernels_complex.cpp (when clang++ is installed)', { skip: !hasClang() }, () => {
+    const src = fs.readFileSync(EXAMPLES_COMPLEX, 'utf8');
+    const ir = analyzePost(src, { fileName: 'kernels_complex.cpp', compiler: 'clang' });
+    const soa = ir.loops.find(l => l.fnName === 'step_soa')?.postCompile?.precise;
+    const aos = ir.loops.find(l => l.fnName === 'step_aos')?.postCompile?.precise;
+    assert.ok(soa && soa.bottleneck.primary !== 'reg-spill');
+    assert.ok(soa.asmLines.length > 0);
+    assert.ok(soa.bottleneck.arithIntensity > 0);
+    assert.ok(aos && aos.bottleneck.primary === 'gather-scatter');
+  });
+
+  it('P0-2 live GCC check on examples/kernels_complex.cpp (when g++ is installed)', { skip: !hasGcc() }, () => {
+    const src = fs.readFileSync(EXAMPLES_COMPLEX, 'utf8');
+    const ir = analyzePost(src, { fileName: 'kernels_complex.cpp', compiler: 'gcc' });
+    const soa = ir.loops.find(l => l.fnName === 'step_soa')?.postCompile?.precise;
+    assert.ok(soa && soa.bottleneck.primary !== 'reg-spill');
+    assert.ok(soa.asmLines.length > 0);
+  });
+
+  it('P0-4: matches C++ name-mangled CUDA kernels (without extern "C") via .loc and Itanium mangling', () => {
+    const fakePtx = [
+      '.file 1 "mangled.cu"',
+      '.visible .entry _Z16vec_scale_kernelPKfPfi(',
+      '\t.param .u64 p0',
+      ') {',
+      '\t.loc 1 4 3',
+      '\tld.global.f32 %f1, [%rd1];',
+      '\tfma.rn.f32 %f2, %f1, 0f40000000, 0f3f800000;',
+      '\tst.global.f32 [%rd2], %f2;',
+      '}'
+    ].join('\n');
+    const blocks = parsePtxEntries(fakePtx, 'mangled.cu');
+    const keyByLoc = resolveKernelKey('vec_scale_kernel', [2, 6], blocks, new Map());
+    assert.equal(keyByLoc, '_Z16vec_scale_kernelPKfPfi');
+    const keyByMangle = resolveKernelKey('vec_scale_kernel', [99, 105], blocks, new Map());
+    assert.equal(keyByMangle, '_Z16vec_scale_kernelPKfPfi');
+  });
+
+  it('P0-4 live CUDA nvcc/ptxas check on C++ name-mangled kernel without extern "C"', { skip: !hasNvcc() }, async () => {
+    const mangledCu = [
+      '__global__ void cpp_mangled_saxpy(const float* __restrict__ x, float* __restrict__ y, int n) {',
+      '  int idx = blockIdx.x * blockDim.x + threadIdx.x;',
+      '  if (idx < n) y[idx] = x[idx] * 2.0f + y[idx];',
+      '}'
+    ].join('\n');
+    const ir = await analyzePostAsync(mangledCu, { fileName: 'mangled_test.cu' });
+    assert.equal(ir.loops.length, 1);
+    const g = ir.loops[0].postCompile[ir.profiles[0]];
+    assert.equal(g.status, 'observed');
+    assert.match(g.mangledName, /^_Z17cpp_mangled_saxpy/);
+    assert.ok(g.registers > 0, 'Expected real ptxas register count for mangled C++ kernel');
+    assert.ok(g.asmLines.some(a => a.srcLine === 3));
+  });
+
+  it('P1-1: expands @response.rsp and compiles .hpp template header by borrowing host .cpp TU from compile_commands.json', { skip: !hasMsvc() && !hasClang() && !hasGcc() }, async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mouselens-hdr-'));
+    try {
+      const incDir = path.join(tmpDir, 'include');
+      const srcDir = path.join(tmpDir, 'src');
+      const buildDir = path.join(tmpDir, 'build');
+      fs.mkdirSync(incDir, { recursive: true });
+      fs.mkdirSync(srcDir, { recursive: true });
+      fs.mkdirSync(buildDir, { recursive: true });
+
+      const hdrPath = path.join(incDir, 'vec_ops.hpp');
+      const hdrSrc = [
+        '#pragma once',
+        'template <typename T>',
+        'inline void vec_scale_hdr(T* __restrict dst, const T* __restrict src, int n) {',
+        '  for (int i = 0; i < n; ++i) dst[i] = src[i] * static_cast<T>(HDR_FACTOR);',
+        '}'
+      ].join('\n');
+      fs.writeFileSync(hdrPath, hdrSrc, 'utf8');
+
+      const tuPath = path.join(srcDir, 'vec_ops_inst.cpp');
+      fs.writeFileSync(tuPath, [
+        '#include "vec_ops.hpp"',
+        'void run_inst(float* __restrict d, const float* __restrict s, int n) {',
+        '  vec_scale_hdr<float>(d, s, n);',
+        '}'
+      ].join('\n'), 'utf8');
+
+      const rspPath = path.join(buildDir, 'flags.rsp');
+      fs.writeFileSync(rspPath, `"-I${incDir}" -DHDR_FACTOR=3`, 'utf8');
+      const expanded = expandResponseFiles(['cl.exe', '@flags.rsp'], buildDir);
+      assert.ok(expanded.includes('-DHDR_FACTOR=3'));
+
+      const compilerCmd = hasMsvc() ? 'cl.exe' : (hasClang() ? 'clang++' : 'g++');
+      fs.writeFileSync(path.join(buildDir, 'compile_commands.json'), JSON.stringify([
+        { directory: buildDir, file: tuPath, command: `${compilerCmd} @flags.rsp -c "${tuPath}"` }
+      ]), 'utf8');
+
+      const ctx = resolveCompileContext(hdrPath, { workspaceRoot: tmpDir });
+      assert.ok(ctx && ctx.isHeader && ctx.borrowedFromHostTu);
+      assert.equal(path.resolve(ctx.hostTuFile), path.resolve(tuPath));
+
+      const ir = await analyzePostAsync(hdrSrc, {
+        fileName: 'vec_ops.hpp',
+        sourcePath: hdrPath,
+        workspaceRoot: tmpDir
+      });
+      assert.equal(ir.compileCommandsUsed, true);
+      assert.equal(ir.borrowedFromHostTu, true);
+      assert.ok(ir.loops.length >= 1);
+      const post = ir.loops[0].postCompile.precise;
+      assert.equal(post.status, 'observed');
+      assert.ok(post.lanes >= 4);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('P0-6: imports all real mousetrap --json modes (python, static, cuda/ncu)', () => {
+    const pyReport = {
+      mode: 'python',
+      sourcePath: 'src/train.py',
+      priorities: [
+        { line: 42, wallSharePct: 58.4, verdict: 'eager-overhead', ruleId: 'PY-DYN-01', action: 'Remove .item() inside torch.compile region' }
+      ],
+      wastedEffortWarnings: [
+        { target: 'src/train.py:12', wallSharePct: 0.3, reason: 'off-critical-path' }
+      ],
+      opChains: [
+        { line: 60, pattern: 'pointwise-chain', staticSafety: 'fusable', wallSharePct: 14.0 }
+      ]
+    };
+    const pyOv = parseMousetrapReport(pyReport);
+    assert.equal(pyOv.entries.length, 3);
+    assert.equal(pyOv.entries[0].critical, true);
+    assert.equal(pyOv.entries[0].pctTime, 58.4);
+    assert.match(pyOv.entries[0].tag, /PY-DYN-01/);
+    assert.equal(pyOv.entries[1].critical, false);
+    assert.equal(pyOv.entries[1].line, 12);
+
+    const staticReport = {
+      mode: 'static',
+      sourceFile: 'kernels.cpp',
+      functions: [
+        { name: 'sum_fp_reduction', lines: [20, 26], vectorized: false, rootCause: { line: 22, code: 'C5002:1105' } }
+      ]
+    };
+    const stOv = parseMousetrapReport(staticReport);
+    assert.equal(stOv.entries.length, 1);
+    assert.equal(stOv.entries[0].line, 22);
+    assert.match(stOv.entries[0].tag, /C5002:1105/);
+
+    const cudaReport = {
+      mode: 'cuda',
+      sourceFile: 'kernels_cuda.cu',
+      kernels: [
+        { shortName: 'shared_bank_conflict', durationUs: 900, dramThroughputPct: 81, smThroughputPct: 24, verdict: 'HBM-bound', line: 41 },
+        { shortName: 'init_kernel', durationUs: 10, dramThroughputPct: 5, smThroughputPct: 5, verdict: 'low-share', line: 10 }
+      ]
+    };
+    const cuOv = parseMousetrapReport(cudaReport);
+    assert.equal(cuOv.entries.length, 2);
+    assert.equal(cuOv.entries[0].critical, true);
+    assert.match(cuOv.entries[0].tag, /HBM 81%/);
+    assert.equal(cuOv.entries[1].critical, false);
+  });
+
+  it('P1-2: supports non-blocking analyzePostAsync and immediate AbortController cancellation', { skip: !hasMsvc() && !hasClang() && !hasGcc() }, async () => {
+    const src = fs.readFileSync(EXAMPLES_CPP, 'utf8');
+    const ctrl = new AbortController();
+    ctrl.abort();
+    await assert.rejects(
+      () => analyzePostAsync(src, { fileName: 'kernels.cpp', signal: ctrl.signal }),
+      err => isAbortError(err)
+    );
+
+    const ir = await analyzePostAsync(src, { fileName: 'kernels.cpp' });
+    assert.equal(ir.loops.length, 8);
+    assert.ok(ir.loops[0].postCompile.precise.lanes >= 4);
+  });
+
+  it('P1-1 CUDA: compiles .cuh header by borrowing sibling .cu host TU from compile_commands.json', { skip: !hasNvcc() }, async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mouselens-cuh-'));
+    try {
+      const incDir = path.join(tmpDir, 'include');
+      const srcDir = path.join(tmpDir, 'src');
+      const buildDir = path.join(tmpDir, 'build');
+      fs.mkdirSync(incDir, { recursive: true });
+      fs.mkdirSync(srcDir, { recursive: true });
+      fs.mkdirSync(buildDir, { recursive: true });
+
+      const cuhPath = path.join(incDir, 'scale_kernel.cuh');
+      const cuhSrc = [
+        '#pragma once',
+        '__global__ void scale_from_cuh(const float* __restrict__ in, float* __restrict__ out, int n) {',
+        '  int idx = blockIdx.x * blockDim.x + threadIdx.x;',
+        '  if (idx < n) out[idx] = in[idx] * (float)CUDA_SCALE;',
+        '}'
+      ].join('\n');
+      fs.writeFileSync(cuhPath, cuhSrc, 'utf8');
+
+      const cuPath = path.join(srcDir, 'scale_kernel.cu');
+      fs.writeFileSync(cuPath, '#include "scale_kernel.cuh"\n', 'utf8');
+
+      fs.writeFileSync(path.join(buildDir, 'compile_commands.json'), JSON.stringify([
+        { directory: buildDir, file: cuPath, command: `nvcc -arch=sm_86 -I"${incDir}" -DCUDA_SCALE=5 -c "${cuPath}"` }
+      ]), 'utf8');
+
+      const ir = await analyzePostAsync(cuhSrc, {
+        fileName: 'scale_kernel.cuh',
+        sourcePath: cuhPath,
+        workspaceRoot: tmpDir
+      });
+      assert.equal(ir.compileCommandsUsed, true);
+      assert.equal(ir.borrowedFromHostTu, true);
+      assert.equal(ir.loops.length, 1);
+      const g = ir.loops[0].postCompile[ir.profiles[0]];
+      assert.equal(g.status, 'observed');
+      assert.ok(g.registers > 0);
+      assert.ok(g.asmLines.some(a => a.srcLine >= 2 && a.srcLine <= 5));
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

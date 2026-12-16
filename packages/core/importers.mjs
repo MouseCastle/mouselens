@@ -156,32 +156,165 @@ export function parsePerfReport(reportText, { criticalThresholdPct = 5.0 } = {})
 }
 
 /**
- * Parses `mousetrap` (or generic profiler) JSON reports into `.mouselens/overlay.json`.
+ * Parses `mousetrap --json` outputs across all modes (`python`, pipeline `run`, `static`, `cuda`/`ncu`)
+ * as well as generic profiler JSON (`entries`/`hotspots`/`findings`) into `.mouselens/overlay.json`.
  */
-export function parseMousetrapReport(jsonText, { criticalThresholdPct = 5.0 } = {}) {
+export function parseMousetrapReport(jsonText, {
+  kernelLocations = {},
+  defaultFile = '',
+  criticalThresholdPct = 5.0
+} = {}) {
   const raw = typeof jsonText === 'string' ? JSON.parse(jsonText) : jsonText;
+  if (!raw || typeof raw !== 'object') {
+    return { schemaVersion: '0.1', source: 'mousetrap', entries: [] };
+  }
+
+  const commonFile = raw.sourcePath || raw.sourceFile || defaultFile || '';
+  const entries = [];
+  const seen = new Set();
+  const pushEntry = e => {
+    if (!e.file || !Number.isFinite(e.line) || e.line < 1) return;
+    const key = `${e.file}:${e.line}:${e.tag}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    entries.push(e);
+  };
+
+  // 1. Real mousetrap `python` / pipeline `run` mode: priorities[]
+  if (Array.isArray(raw.priorities)) {
+    for (const p of raw.priorities) {
+      const file = p?.file || commonFile;
+      const line = Number(p?.line);
+      if (!file || !Number.isFinite(line)) continue;
+      const pctTime = Number.isFinite(Number(p.wallSharePct)) ? Number(Number(p.wallSharePct).toFixed(1)) : null;
+      const tagParts = [p.verdict, p.ruleId].filter(Boolean);
+      pushEntry({
+        file: String(file),
+        line: Math.max(1, Math.round(line)),
+        pctTime,
+        critical: true,
+        tag: tagParts.join(' · ') || 'priority hotspot',
+        detail: String(p.action || p.detail || '').trim()
+      });
+    }
+  }
+
+  // 2. Real mousetrap `wastedEffortWarnings[]` (off-critical-path gating)
+  if (Array.isArray(raw.wastedEffortWarnings)) {
+    for (const w of raw.wastedEffortWarnings) {
+      let file = w?.file || commonFile;
+      let line = Number(w?.line);
+      if ((!Number.isFinite(line) || !file) && typeof w?.target === 'string') {
+        const tm = w.target.match(/^(.+?):(\d+)$/);
+        if (tm) {
+          if (!w.file && /[./\\]/.test(tm[1])) file = tm[1];
+          if (!Number.isFinite(line)) line = parseInt(tm[2], 10);
+        }
+      }
+      if (!file || !Number.isFinite(line)) continue;
+      const pctTime = Number.isFinite(Number(w.wallSharePct)) ? Number(Number(w.wallSharePct).toFixed(1)) : null;
+      pushEntry({
+        file: String(file),
+        line: Math.max(1, Math.round(line)),
+        pctTime,
+        critical: false,
+        tag: String(w.reason || w.verdict || 'skip opt').trim(),
+        detail: String(w.message || w.detail || '').trim()
+      });
+    }
+  }
+
+  // 3. Real mousetrap `opChains[]` (Python fusion / graph break annotations)
+  if (Array.isArray(raw.opChains)) {
+    for (const oc of raw.opChains) {
+      const file = oc?.file || commonFile;
+      const line = Number(oc?.line);
+      if (!file || !Number.isFinite(line)) continue;
+      const pctTime = Number.isFinite(Number(oc.wallSharePct)) ? Number(Number(oc.wallSharePct).toFixed(1)) : null;
+      const tag = [oc.pattern, oc.staticSafety].filter(Boolean).join(' · ') || 'op-chain';
+      pushEntry({
+        file: String(file),
+        line: Math.max(1, Math.round(line)),
+        pctTime,
+        critical: typeof oc.critical === 'boolean' ? oc.critical : (pctTime !== null ? pctTime >= criticalThresholdPct : true),
+        tag,
+        detail: String(oc.detail || oc.action || '').trim()
+      });
+    }
+  }
+
+  // 4. Real mousetrap `static` (C++) mode: functions[]
+  if (Array.isArray(raw.functions)) {
+    for (const fn of raw.functions) {
+      const file = fn?.file || commonFile;
+      const line = Number(fn?.rootCause?.line ?? (Array.isArray(fn?.lines) ? fn.lines[0] : fn?.line));
+      if (!file || !Number.isFinite(line)) continue;
+      const vec = Boolean(fn.vectorized);
+      const code = fn.rootCause?.code || fn.rootCause?.reason || '';
+      pushEntry({
+        file: String(file),
+        line: Math.max(1, Math.round(line)),
+        pctTime: Number.isFinite(Number(fn.wallSharePct)) ? Number(Number(fn.wallSharePct).toFixed(1)) : null,
+        critical: !vec,
+        tag: vec ? `vectorized${fn.lanes ? ' ' + fn.lanes + '×' : ''}` : `scalar${code ? ' · ' + code : ''}`,
+        detail: String(fn.rootCause?.action || fn.name || '').trim()
+      });
+    }
+  }
+
+  // 5. Real mousetrap `cuda` / `ncu` mode: kernels[]
+  if (Array.isArray(raw.kernels)) {
+    const totalDur = raw.kernels.reduce((acc, k) => acc + (Number(k?.durationUs) || 0), 0);
+    for (const k of raw.kernels) {
+      const kName = k?.shortName || demangleKernelName(k?.kernelName || '');
+      const loc = kernelLocations[kName] || {};
+      const file = k?.file || loc.file || commonFile || (kName ? `${kName}.cu` : '');
+      const line = Number(k?.line ?? loc.line ?? 1);
+      if (!file || !Number.isFinite(line)) continue;
+      const dur = Number(k?.durationUs);
+      const pctTime = Number.isFinite(Number(k?.wallSharePct))
+        ? Number(Number(k.wallSharePct).toFixed(1))
+        : (totalDur > 0 && Number.isFinite(dur) ? Number(((dur / totalDur) * 100).toFixed(1)) : null);
+      const tags = [];
+      if (Number.isFinite(Number(k.dramThroughputPct))) tags.push(`HBM ${Math.round(Number(k.dramThroughputPct))}%`);
+      if (Number.isFinite(Number(k.smThroughputPct))) tags.push(`SM ${Math.round(Number(k.smThroughputPct))}%`);
+      if (k.verdict) tags.push(String(k.verdict));
+      pushEntry({
+        file: String(file),
+        line: Math.max(1, Math.round(line)),
+        kernel: kName || undefined,
+        pctTime,
+        critical: typeof k.critical === 'boolean' ? k.critical : (pctTime !== null ? pctTime >= criticalThresholdPct : true),
+        tag: tags.join(' · ') || 'CUDA kernel',
+        detail: String(k.action || k.detail || '').trim()
+      });
+    }
+  }
+
+  // 6. Generic fallback: top-level array or entries/hotspots/findings
   const list = Array.isArray(raw)
     ? raw
     : (raw.entries || raw.hotspots || raw.findings || []);
 
-  const entries = [];
   for (const item of list) {
-    if (!item || !item.file || !Number.isFinite(Number(item.line))) continue;
-    const pctRaw = item.pctTime ?? item.selfPct ?? item.gpuPct ?? item.pct;
+    const file = item?.file || commonFile;
+    if (!item || !file || !Number.isFinite(Number(item.line))) continue;
+    const pctRaw = item.pctTime ?? item.selfPct ?? item.gpuPct ?? item.wallSharePct ?? item.pct;
     const pctTime = Number.isFinite(Number(pctRaw)) ? Number(Number(pctRaw).toFixed(1)) : null;
     const critical = typeof item.critical === 'boolean'
       ? item.critical
       : (pctTime !== null ? pctTime >= criticalThresholdPct : true);
-    const tag = String(item.tag || item.bottleneck || item.reason || '').trim();
-    entries.push({
-      file: String(item.file),
+    const tag = String(item.tag || item.bottleneck || item.verdict || item.reason || '').trim();
+    pushEntry({
+      file: String(file),
       line: Math.max(1, Math.round(Number(item.line))),
       pctTime,
       critical,
       tag,
-      detail: String(item.detail || '').trim()
+      detail: String(item.detail || item.action || '').trim()
     });
   }
+
   return {
     schemaVersion: '0.1',
     source: (raw && raw.source) || 'mousetrap',
