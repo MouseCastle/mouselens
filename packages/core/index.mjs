@@ -6,6 +6,7 @@
  * `compile_commands.json` flag inheritance, `.h/.hpp/.cuh` host TU borrowing,
  * Before/After deltas, deterministic fixes, and profiler overlay importers.
  */
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -14,8 +15,26 @@ import { parsePreCompile, parseCudaPreCompile } from './pre-ast.mjs';
 import { compileWithMsvc, compileWithMsvcAsync, matchLoopPost, hasMsvc, resolveMsvcToolchain, parseMsvcVecReport } from './adapters/msvc.mjs';
 import { compileWithClang, compileWithClangAsync, matchClangLoopPost, hasClang, resolveClangBin, parseClangRemarks } from './adapters/clang.mjs';
 import { compileWithGcc, compileWithGccAsync, matchGccLoopPost, hasGcc, resolveGccBin, parseGccOptInfo } from './adapters/gcc.mjs';
-import { compileWithCuda, compileWithCudaAsync, matchCudaKernelPost, hasNvcc, resolveNvccBin, resolvePtxasBin, parsePtxEntries, resolveKernelKey } from './adapters/cuda.mjs';
+import {
+  compileWithCuda,
+  compileWithCudaAsync,
+  matchCudaKernelPost,
+  hasNvcc,
+  resolveNvccBin,
+  resolvePtxasBin,
+  parsePtxEntries,
+  resolveKernelKey,
+  resolveKernelSpecializations,
+  formatTemplateSpecLabel
+} from './adapters/cuda.mjs';
 import { parseDwarfFileTable, parseDwarfAsm, analyzeLoopDwarfAsm } from './adapters/dwarf-asm.mjs';
+import {
+  parseCuobjdumpResourceUsage,
+  parseObjdumpDisassembly,
+  tryLoadPrebuiltArtifact,
+  tryLoadPrebuiltArtifactAsync
+} from './artifact-fastpath.mjs';
+import { filterLoopsForDisplay } from './scope-filter.mjs';
 import {
   resolveCompileContext,
   findCompileCommands,
@@ -45,8 +64,24 @@ export { parsePreCompile, parseCudaPreCompile } from './pre-ast.mjs';
 export { hasMsvc, resolveMsvcToolchain, parseMsvcVecReport } from './adapters/msvc.mjs';
 export { hasClang, resolveClangBin, parseClangRemarks, matchClangLoopPost } from './adapters/clang.mjs';
 export { hasGcc, resolveGccBin, parseGccOptInfo, matchGccLoopPost } from './adapters/gcc.mjs';
-export { hasNvcc, resolveNvccBin, resolvePtxasBin, parsePtxEntries, resolveKernelKey } from './adapters/cuda.mjs';
+export {
+  hasNvcc,
+  resolveNvccBin,
+  resolvePtxasBin,
+  parsePtxEntries,
+  resolveKernelKey,
+  resolveKernelSpecializations,
+  formatTemplateSpecLabel,
+  matchCudaKernelPost
+} from './adapters/cuda.mjs';
 export { parseDwarfFileTable, parseDwarfAsm, analyzeLoopDwarfAsm } from './adapters/dwarf-asm.mjs';
+export {
+  parseCuobjdumpResourceUsage,
+  parseObjdumpDisassembly,
+  tryLoadPrebuiltArtifact,
+  tryLoadPrebuiltArtifactAsync
+} from './artifact-fastpath.mjs';
+export { filterLoopsForDisplay } from './scope-filter.mjs';
 export {
   resolveCompileContext,
   findCompileCommands,
@@ -339,6 +374,62 @@ function computeCompileSchemaHealth(pre, loops, profilesList, adapter) {
   return { status: 'ok', warnings: [] };
 }
 
+const MAX_CACHE_ENTRIES = 32;
+
+function resolveCacheDir(cacheDir, workspaceRoot) {
+  if (cacheDir) return path.resolve(cacheDir);
+  if (workspaceRoot) return path.join(path.resolve(workspaceRoot), '.mouselens', 'cache');
+  return null;
+}
+
+function buildCacheKey({ adapter, flags, sourceCode, arch = '' }) {
+  const h = crypto.createHash('sha256');
+  h.update(`${IR_SCHEMA_VERSION}|${adapter}|${arch}|${(flags || []).join(' ')}|${sourceCode}`);
+  return h.digest('hex').slice(0, 32);
+}
+
+function readDiskCache(dir, key) {
+  if (!dir || !key) return null;
+  const p = path.join(dir, `${key}.json`);
+  if (!fs.existsSync(p)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
+    if (parsed && parsed.schemaVersion === IR_SCHEMA_VERSION) {
+      const now = new Date();
+      try { fs.utimesSync(p, now, now); } catch {}
+      return { ...parsed, cacheHit: true };
+    }
+  } catch {
+    // Ignore corrupted cache file
+  }
+  return null;
+}
+
+function writeDiskCache(dir, key, ir) {
+  if (!dir || !key || !ir) return;
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    const p = path.join(dir, `${key}.json`);
+    fs.writeFileSync(p, JSON.stringify({ ...ir, cacheHit: false }), 'utf8');
+    // Evict oldest files beyond MAX_CACHE_ENTRIES
+    const entries = fs.readdirSync(dir)
+      .filter(f => f.endsWith('.json'))
+      .map(f => {
+        const fp = path.join(dir, f);
+        try { return { fp, mtime: fs.statSync(fp).mtimeMs }; } catch { return null; }
+      })
+      .filter(Boolean);
+    if (entries.length > MAX_CACHE_ENTRIES) {
+      entries.sort((a, b) => a.mtime - b.mtime);
+      for (const old of entries.slice(0, entries.length - MAX_CACHE_ENTRIES)) {
+        try { fs.unlinkSync(old.fp); } catch {}
+      }
+    }
+  } catch {
+    // Non-fatal cache write failure
+  }
+}
+
 export function analyzePost(srcText, {
   fileName = 'kernels.cpp',
   sourcePath = '',
@@ -352,7 +443,11 @@ export function analyzePost(srcText, {
   clangPath = '',
   gccPath = '',
   nvccPath = '',
-  workDir = null
+  workDir = null,
+  cacheDir = null,
+  usePrebuiltFastPath = true,
+  preferLiveRemarks = false,
+  forceRecompile = false
 } = {}) {
   const pre = analyzePre(srcText, { fileName, targetProfile });
   const dir = workDir || fs.mkdtempSync(path.join(os.tmpdir(), 'mouselens-'));
@@ -367,11 +462,21 @@ export function analyzePost(srcText, {
     ? 'cuda'
     : selectCpuAdapter({ compiler, compileCtx, msvcPath, clangPath, gccPath });
   const prep = prepareCompileInputs({ pre, dir, fileName, sourcePath, workspaceRoot, compileCtx });
+  const resolvedCacheDir = resolveCacheDir(cacheDir, workspaceRoot);
 
   try {
     if (pre.targetKind === 'gpu') {
       const resolvedArch = compileCtx?.cudaArch || cudaArch;
       const extraFlags = buildAdapterBaseFlags('nvcc', { ...prep, compileCtx });
+      const cacheKey = buildCacheKey({ adapter: 'cuda', flags: extraFlags, sourceCode: pre.sourceCode, arch: resolvedArch });
+      if (!forceRecompile) {
+        const cached = readDiskCache(resolvedCacheDir, cacheKey);
+        if (cached) return cached;
+        if (usePrebuiltFastPath && !preferLiveRemarks) {
+          const fast = tryLoadPrebuiltArtifact({ pre, sourcePath, compileCtx, targetFile: prep.targetFile, cudaArch: resolvedArch, nvccPath });
+          if (fast) { writeDiskCache(resolvedCacheDir, cacheKey, fast); return fast; }
+        }
+      }
       const runGpu = src => {
         const build = compileWithCuda(src, dir, resolvedArch, { nvccPath, msvcPath, extraFlags, targetFile: prep.targetFile });
         return pre.loops.map(kernel => ({
@@ -391,25 +496,41 @@ export function analyzePost(srcText, {
         else throw err;
       }
 
-      return {
+      const result = {
         ...pre,
         compiledAt: new Date().toISOString(),
         adapter: 'cuda',
         compileCommandsUsed: Boolean(compileCtx),
         borrowedFromHostTu: Boolean(compileCtx?.borrowedFromHostTu),
+        cacheHit: false,
+        artifactFastPath: false,
         profiles: [resolvedArch],
         schemaHealth: computeCompileSchemaHealth(pre, loops, [resolvedArch], 'cuda'),
         loops
       };
+      writeDiskCache(resolvedCacheDir, cacheKey, result);
+      return result;
     }
 
-    const resolvedProfiles = profiles || (
-      adapter === 'msvc'
-        ? { precise: [], fast: ['/fp:fast'] }
-        : { precise: [], fast: ['-ffast-math'] }
-    );
+    const defaultProfiles = adapter === 'msvc'
+      ? { precise: [], fast: ['/fp:fast'] }
+      : { precise: [], fast: ['-ffast-math'] };
+    const resolvedProfiles = !profiles
+      ? defaultProfiles
+      : (Array.isArray(profiles)
+        ? Object.fromEntries(profiles.map(p => [p, defaultProfiles[p] || []]))
+        : profiles);
     const baseFlags = buildAdapterBaseFlags(adapter, { ...prep, compileCtx });
     const profileNames = Object.keys(resolvedProfiles);
+    const cacheKey = buildCacheKey({ adapter, flags: [...baseFlags, ...profileNames], sourceCode: pre.sourceCode });
+    if (!forceRecompile) {
+      const cached = readDiskCache(resolvedCacheDir, cacheKey);
+      if (cached) return cached;
+      if (usePrebuiltFastPath && !preferLiveRemarks) {
+        const fast = tryLoadPrebuiltArtifact({ pre, sourcePath, compileCtx, targetFile: prep.targetFile, profileNames });
+        if (fast) { writeDiskCache(resolvedCacheDir, cacheKey, fast); return fast; }
+      }
+    }
 
     const runCpu = src => {
       const builds = {};
@@ -447,25 +568,28 @@ export function analyzePost(srcText, {
       else throw err;
     }
 
-    return {
+    const result = {
       ...pre,
       compiledAt: new Date().toISOString(),
       adapter,
       compileCommandsUsed: Boolean(compileCtx),
       borrowedFromHostTu: Boolean(compileCtx?.borrowedFromHostTu),
+      cacheHit: false,
+      artifactFastPath: false,
       profiles: profileNames,
       schemaHealth: computeCompileSchemaHealth(pre, loops, profileNames, adapter),
       loops
     };
+    writeDiskCache(resolvedCacheDir, cacheKey, result);
+    return result;
   } finally {
     if (cleanup) fs.rmSync(dir, { recursive: true, force: true });
   }
 }
 
 /**
- * Non-blocking, cancellable (`AbortSignal`) post-compile analysis.
- * Runs CPU `precise`/`fast` profiles in parallel via `Promise.all` and uses single-pass
- * `nvcc -ptx -lineinfo` + `ptxas -v` for CUDA so VS Code & web servers never freeze.
+ * Non-blocking, cancellable (`AbortSignal`) post-compile analysis with disk LRU cache
+ * and prebuilt CMake artifact fast-path (`<100ms` when object file is fresh).
  */
 export async function analyzePostAsync(srcText, {
   fileName = 'kernels.cpp',
@@ -481,6 +605,10 @@ export async function analyzePostAsync(srcText, {
   gccPath = '',
   nvccPath = '',
   workDir = null,
+  cacheDir = null,
+  usePrebuiltFastPath = true,
+  preferLiveRemarks = false,
+  forceRecompile = false,
   signal = null
 } = {}) {
   if (signal?.aborted) {
@@ -503,11 +631,21 @@ export async function analyzePostAsync(srcText, {
     ? 'cuda'
     : selectCpuAdapter({ compiler, compileCtx, msvcPath, clangPath, gccPath });
   const prep = prepareCompileInputs({ pre, dir, fileName, sourcePath, workspaceRoot, compileCtx });
+  const resolvedCacheDir = resolveCacheDir(cacheDir, workspaceRoot);
 
   try {
     if (pre.targetKind === 'gpu') {
       const resolvedArch = compileCtx?.cudaArch || cudaArch;
       const extraFlags = buildAdapterBaseFlags('nvcc', { ...prep, compileCtx });
+      const cacheKey = buildCacheKey({ adapter: 'cuda', flags: extraFlags, sourceCode: pre.sourceCode, arch: resolvedArch });
+      if (!forceRecompile) {
+        const cached = readDiskCache(resolvedCacheDir, cacheKey);
+        if (cached) return cached;
+        if (usePrebuiltFastPath && !preferLiveRemarks) {
+          const fast = await tryLoadPrebuiltArtifactAsync({ pre, sourcePath, compileCtx, targetFile: prep.targetFile, cudaArch: resolvedArch, nvccPath, signal });
+          if (fast) { writeDiskCache(resolvedCacheDir, cacheKey, fast); return fast; }
+        }
+      }
       const runGpuAsync = async src => {
         const build = await compileWithCudaAsync(src, dir, resolvedArch, {
           nvccPath, msvcPath, extraFlags, targetFile: prep.targetFile, signal
@@ -530,26 +668,42 @@ export async function analyzePostAsync(srcText, {
         else throw err;
       }
 
-      return {
+      const result = {
         ...pre,
         compiledAt: new Date().toISOString(),
         adapter: 'cuda',
         compileCommandsUsed: Boolean(compileCtx),
         borrowedFromHostTu: Boolean(compileCtx?.borrowedFromHostTu),
+        cacheHit: false,
+        artifactFastPath: false,
         profiles: [resolvedArch],
         schemaHealth: computeCompileSchemaHealth(pre, loops, [resolvedArch], 'cuda'),
         loops
       };
+      writeDiskCache(resolvedCacheDir, cacheKey, result);
+      return result;
     }
 
-    const resolvedProfiles = profiles || (
-      adapter === 'msvc'
-        ? { precise: [], fast: ['/fp:fast'] }
-        : { precise: [], fast: ['-ffast-math'] }
-    );
+    const defaultProfiles = adapter === 'msvc'
+      ? { precise: [], fast: ['/fp:fast'] }
+      : { precise: [], fast: ['-ffast-math'] };
+    const resolvedProfiles = !profiles
+      ? defaultProfiles
+      : (Array.isArray(profiles)
+        ? Object.fromEntries(profiles.map(p => [p, defaultProfiles[p] || []]))
+        : profiles);
     const baseFlags = buildAdapterBaseFlags(adapter, { ...prep, compileCtx });
     const profileEntries = Object.entries(resolvedProfiles);
     const profileNames = profileEntries.map(([k]) => k);
+    const cacheKey = buildCacheKey({ adapter, flags: [...baseFlags, ...profileNames], sourceCode: pre.sourceCode });
+    if (!forceRecompile) {
+      const cached = readDiskCache(resolvedCacheDir, cacheKey);
+      if (cached) return cached;
+      if (usePrebuiltFastPath && !preferLiveRemarks) {
+        const fast = await tryLoadPrebuiltArtifactAsync({ pre, sourcePath, compileCtx, targetFile: prep.targetFile, profileNames, signal });
+        if (fast) { writeDiskCache(resolvedCacheDir, cacheKey, fast); return fast; }
+      }
+    }
 
     const runCpuAsync = async src => {
       const results = await Promise.all(profileEntries.map(async ([pName, pFlags]) => {
@@ -597,16 +751,20 @@ export async function analyzePostAsync(srcText, {
       else throw err;
     }
 
-    return {
+    const result = {
       ...pre,
       compiledAt: new Date().toISOString(),
       adapter,
       compileCommandsUsed: Boolean(compileCtx),
       borrowedFromHostTu: Boolean(compileCtx?.borrowedFromHostTu),
+      cacheHit: false,
+      artifactFastPath: false,
       profiles: profileNames,
       schemaHealth: computeCompileSchemaHealth(pre, loops, profileNames, adapter),
       loops
     };
+    writeDiskCache(resolvedCacheDir, cacheKey, result);
+    return result;
   } finally {
     if (cleanup) fs.rmSync(dir, { recursive: true, force: true });
   }

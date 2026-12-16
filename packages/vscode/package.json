@@ -2,7 +2,7 @@
   "name": "mouselens-vscode",
   "displayName": "mouselens",
   "description": "Code-to-hardware visual execution inspector: mechanical PRE (AST) vs POST (MSVC AVX2 / CUDA nvcc) hover SVG & 3-axis baseline micro-scope.",
-  "version": "0.4.3",
+  "version": "0.5.0",
   "publisher": "mousecastle",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -169,6 +169,16 @@
           ],
           "default": "activeLoopOnly",
           "description": "Controls line-level role badges (shared/index/copy/sync/compute): 'activeLoopOnly' expands only the loop/kernel containing the cursor."
+        },
+        "mouselens.lensDensity": {
+          "type": "string",
+          "enum": [
+            "smart",
+            "all",
+            "cursorFunctionOnly"
+          ],
+          "default": "smart",
+          "description": "Controls inline badge density on large files: 'smart' caps >14 loops to cursor function, hotspots, deltas, and severe bottlenecks."
         },
         "mouselens.showPhaseBadges": {
           "type": "boolean",

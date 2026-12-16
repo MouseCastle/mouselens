@@ -147,13 +147,29 @@ export function extractCompileFlags(entry) {
   const passthroughFlags = [];
   let stdFlag = null;
   let cudaArch = null;
+  let outputObjectPath = entry.output ? resolveDir(entry.output, directory) : null;
 
   for (let i = 1; i < args.length; i++) {
     const a = args[i];
     if (!a) continue;
 
+    // Capture output object path (`-o <path>` / `/Fo<path>`) without passing `-o` to live compilers
+    if (a === '-o') {
+      if (i + 1 < args.length && !outputObjectPath) outputObjectPath = resolveDir(args[i + 1], directory);
+      i++;
+      continue;
+    }
+    if (a.startsWith('-o') && a.length > 2 && !a.startsWith('-o2') && !a.startsWith('-o3')) {
+      if (!outputObjectPath) outputObjectPath = resolveDir(a.slice(2), directory);
+      continue;
+    }
+    if (/^\/Fo/i.test(a) && a.length > 3) {
+      if (!outputObjectPath) outputObjectPath = resolveDir(a.slice(3), directory);
+      continue;
+    }
+
     // Skip blocking output / dependency / Werror flags
-    if (a === '-o' || a === '-MF' || a === '-MT' || a === '-MQ') { i++; continue; }
+    if (a === '-MF' || a === '-MT' || a === '-MQ') { i++; continue; }
     if (
       a === '-c' || a === '/c' || a === '-Werror' || a === '/WX' ||
       a === '-MD' || a === '-MMD' || a === '-MP' || a === '/showIncludes' ||
@@ -240,7 +256,8 @@ export function extractCompileFlags(entry) {
     defines: [...new Set(defines)],
     passthroughFlags: [...new Set(passthroughFlags)],
     stdFlag,
-    cudaArch
+    cudaArch,
+    outputObjectPath
   };
 }
 

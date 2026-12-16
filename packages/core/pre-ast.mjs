@@ -159,57 +159,254 @@ function extractStructSizes(cleanSrc) {
   return sizes;
 }
 
-const CONTROL_KEYWORDS = new Set(['if', 'for', 'while', 'switch', 'catch', 'else', 'return', 'do', 'class', 'struct', 'namespace', 'union', 'enum']);
+const CONTROL_KEYWORDS = new Set([
+  'if', 'for', 'while', 'switch', 'catch', 'else', 'return', 'do',
+  'class', 'struct', 'namespace', 'union', 'enum', 'extern',
+  'sizeof', 'decltype', 'alignas', 'static_assert', 'requires', 'try'
+]);
 
 function inferElemBytes(params = '') {
-  if (/\bdouble\s*(?:\*|__restrict|restrict)/.test(params) || /\bdouble\s*\*/.test(params)) return 8;
-  if (/\b(?:__half|half|__nv_bfloat16|nv_bfloat16|uint16_t|int16_t)\s*\*/.test(params)) return 2;
+  if (/\bdouble\s*(?:\*|__restrict|restrict|&)/.test(params) || /\bdouble\s*\*/.test(params)) return 8;
+  if (/\b(?:__half2?|half2?|__nv_bfloat162?|nv_bfloat162?|bfloat16|uint16_t|int16_t)\s*(?:\*|__restrict|restrict|&)/.test(params)) return 2;
+  if (/\b(?:int8_t|uint8_t)\s*(?:\*|__restrict|restrict|&)/.test(params)) return 1;
   return 4;
 }
 
-function extractFunctions(cleanSrc, rawSrc) {
-  const fns = [];
-  const fnRe = /(?:^|\n)[ \t]*(?:\[\[[^\]]*\]\]\s*)*(?:template\s*<[^>]*>\s*)?(?:(?:static|inline|constexpr|virtual|explicit|__forceinline|__host__|__device__|extern\s+"C")\s+)*(?:auto|(?:const\s+)?(?:unsigned\s+)?(?:void|float|double|int|unsigned|size_t|int32_t|int64_t|uint32_t|uint64_t|bool|half|__half|__nv_bfloat16|T))\s+([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)\s*\(([^)]*)\)(?:\s*(?:const|noexcept(?:\([^)]*\))?|override|final))*(?:\s*->\s*[^\{;]+)?\s*\{/g;
-  let m;
-  while ((m = fnRe.exec(cleanSrc)) !== null) {
-    const rawName = m[1];
-    const shortName = rawName.includes('::') ? rawName.split('::').pop() : rawName;
-    if (CONTROL_KEYWORDS.has(shortName)) continue;
-    const params = m[2];
-    const openBrace = fnRe.lastIndex - 1;
-    const closeBrace = findMatchingBrace(cleanSrc, openBrace);
-    const startOffset = m.index + (m[0].startsWith('\n') ? 1 : 0);
-    const fnStartLine = lineAt(cleanSrc, startOffset);
-    const fnEndLine = lineAt(cleanSrc, closeBrace);
+function findMatchingParenBackward(text, closePos) {
+  let depth = 0;
+  for (let i = closePos; i >= 0; i--) {
+    if (text[i] === ')') depth++;
+    else if (text[i] === '(') {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
 
+function findMatchingAngleBackward(text, closePos) {
+  let depth = 0;
+  for (let i = closePos; i >= 0; i--) {
+    if (text[i] === '>') depth++;
+    else if (text[i] === '<') {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Strips trailing qualifiers (`const`, `noexcept(...)`, `override`, `final`, `-> Ret`)
+ * immediately before a function body `{`, returning the index of the parameter list's `)`.
+ */
+function locateParamCloseBeforeBrace(text, openBrace) {
+  let p = openBrace - 1;
+  while (p >= 0 && /\s/.test(text[p])) p--;
+  if (p < 0) return -1;
+
+  // Find candidate boundary back to `;`, `{`, `}` to avoid scanning whole file
+  let bound = p;
+  while (bound > 0 && text[bound] !== ';' && text[bound] !== '{' && text[bound] !== '}') {
+    bound--;
+  }
+  const seg = text.slice(bound, openBrace);
+
+  // Strip trailing return type `-> ...` if present outside parens
+  let depthParen = 0;
+  let depthAngle = 0;
+  let arrowPos = -1;
+  for (let i = seg.length - 1; i >= 1; i--) {
+    const ch = seg[i];
+    if (ch === ')') depthParen++;
+    else if (ch === '(') depthParen = Math.max(0, depthParen - 1);
+    else if (ch === '>' && seg[i - 1] !== '-') depthAngle++;
+    else if (ch === '<') depthAngle = Math.max(0, depthAngle - 1);
+    else if (depthParen === 0 && depthAngle === 0 && ch === '>' && seg[i - 1] === '-') {
+      arrowPos = bound + i - 1;
+      break;
+    }
+  }
+  if (arrowPos !== -1) {
+    p = arrowPos - 1;
+    while (p >= 0 && /\s/.test(text[p])) p--;
+  }
+
+  // Walk backward over trailing qualifiers (`const`, `noexcept`, `noexcept(...)`, `override`, `final`, `volatile`, `mutable`)
+  for (let iter = 0; iter < 6; iter++) {
+    while (p >= 0 && /\s/.test(text[p])) p--;
+    if (p < 0) return -1;
+    if (text[p] === ')') {
+      // Check if this `)` belongs to `noexcept(...)` or `__launch_bounds__(...)`
+      const open = findMatchingParenBackward(text, p);
+      if (open < 0) return -1;
+      const beforeParen = text.slice(Math.max(0, open - 24), open).trimEnd();
+      if (/\b(?:noexcept|requires|__attribute__|__launch_bounds__)$/.test(beforeParen)) {
+        p = open - 1;
+        while (p >= 0 && /\s/.test(text[p])) p--;
+        while (p >= 0 && /[A-Za-z0-9_]/.test(text[p])) p--;
+        continue;
+      }
+      return p;
+    }
+    const wordEnd = p + 1;
+    while (p >= 0 && /[A-Za-z0-9_]/.test(text[p])) p--;
+    const word = text.slice(p + 1, wordEnd);
+    if (/^(?:const|noexcept|override|final|volatile|mutable)$/.test(word)) {
+      continue;
+    }
+    return -1;
+  }
+  return -1;
+}
+
+/**
+ * Brace-balanced C++/CUDA function header scanner supporting arbitrary qualified/templated
+ * return types (`at::Tensor`, `ggml_tensor*`, `absl::StatusOr<std::vector<float>>`,
+ * `typename Traits::Out`), export macros (`TORCH_API`, `C10_HOST_DEVICE`, `__host__`,
+ * `__device__`, `__global__`), multi-line `template <...>`, and nested namespace/class methods.
+ */
+function scanBraceBalancedFunctions(cleanSrc, rawSrc, { cudaOnly = false } = {}) {
+  const fns = [];
+  const len = cleanSrc.length;
+  let i = 0;
+
+  while (i < len) {
+    // Skip preprocessor directive lines (`#define ...`, `#include ...`, `#pragma ...`)
+    if (cleanSrc[i] === '#' && (i === 0 || cleanSrc[i - 1] === '\n')) {
+      while (i < len) {
+        if (cleanSrc[i] === '\n' && cleanSrc[i - 1] !== '\\') break;
+        i++;
+      }
+      i++;
+      continue;
+    }
+
+    if (cleanSrc[i] !== '{') {
+      i++;
+      continue;
+    }
+
+    const openBrace = i;
+    const closeBrace = findMatchingBrace(cleanSrc, openBrace);
+    const paramClose = locateParamCloseBeforeBrace(cleanSrc, openBrace);
+    if (paramClose < 0) {
+      // Container block (`namespace {`, `class Foo {`, `struct Bar {`, `extern "C" {`): step inside!
+      i = openBrace + 1;
+      continue;
+    }
+
+    const paramOpen = findMatchingParenBackward(cleanSrc, paramClose);
+    if (paramOpen < 0) {
+      i = openBrace + 1;
+      continue;
+    }
+
+    // Read function name (supporting `ns::Class::method` and template specialization `fn<T>`)
+    let nameEnd = paramOpen - 1;
+    while (nameEnd >= 0 && /\s/.test(cleanSrc[nameEnd])) nameEnd--;
+    if (nameEnd >= 0 && cleanSrc[nameEnd] === '>') {
+      const angOpen = findMatchingAngleBackward(cleanSrc, nameEnd);
+      if (angOpen > 0) {
+        nameEnd = angOpen - 1;
+        while (nameEnd >= 0 && /\s/.test(cleanSrc[nameEnd])) nameEnd--;
+      }
+    }
+    let nameStart = nameEnd;
+    while (nameStart >= 0 && /[A-Za-z0-9_:]/.test(cleanSrc[nameStart])) nameStart--;
+    nameStart++;
+    const rawName = cleanSrc.slice(nameStart, nameEnd + 1);
+    const shortName = rawName.includes('::') ? rawName.split('::').pop() : rawName;
+
+    if (!rawName || !/^[A-Za-z_]/.test(shortName) || CONTROL_KEYWORDS.has(shortName)) {
+      i = openBrace + 1;
+      continue;
+    }
+
+    // Walk backward from `nameStart` to the start of the declaration (past `;`, `{`, `}`, or `#...` line)
+    let declStart = nameStart;
+    while (declStart > 0) {
+      const ch = cleanSrc[declStart - 1];
+      if (ch === ';' || ch === '{' || ch === '}') break;
+      if (ch === '\n') {
+        // Stop if previous line was a preprocessor directive
+        const prevLineEnd = declStart - 1;
+        let prevLineStart = prevLineEnd - 1;
+        while (prevLineStart >= 0 && cleanSrc[prevLineStart] !== '\n') prevLineStart--;
+        const prevLine = cleanSrc.slice(prevLineStart + 1, prevLineEnd).trim();
+        if (prevLine.startsWith('#')) break;
+      }
+      declStart--;
+    }
+    while (declStart < nameStart && /\s/.test(cleanSrc[declStart])) declStart++;
+
+    const headerPrefix = cleanSrc.slice(declStart, nameStart).trim();
+    const fullHeader = cleanSrc.slice(declStart, openBrace).trim();
+
+    // Must have a return type token before `rawName` (filters out bare macro calls like `DEF_FN(foo) {` and constructors)
+    if (!headerPrefix || /=$/.test(headerPrefix) || /\b(?:return|else)\b$/.test(headerPrefix)) {
+      i = openBrace + 1;
+      continue;
+    }
+
+    // Reject class/struct/enum/namespace definitions accidentally matched via macro parens
+    if (/^\s*(?:class|struct|enum|union|namespace)\b/.test(headerPrefix)) {
+      i = openBrace + 1;
+      continue;
+    }
+
+    // Check CUDA qualifiers
+    const isGlobal = /\b__global__\b/.test(headerPrefix);
+    const isDevice = !isGlobal && /\b(?:__device__|C10_HOST_DEVICE|GGML_CUDA_DEVICE)\b/.test(headerPrefix);
+
+    if (cudaOnly && !isGlobal && !isDevice) {
+      // Skip regular host functions inside .cu files when scanning GPU kernels/device fns
+      i = closeBrace + 1;
+      continue;
+    }
+
+    const params = cleanSrc.slice(paramOpen + 1, paramClose);
+    const fnStartLine = lineAt(cleanSrc, declStart);
+    const fnEndLine = lineAt(cleanSrc, closeBrace);
     const elemBytes = inferElemBytes(params);
     const ptrCount = (params.match(/\*/g) || []).length;
-    const restrictCount = (params.match(/(?:__restrict\b|restrict\b)/g) || []).length;
+    const restrictCount = (params.match(/(?:__restrict__\b|__restrict\b|restrict\b)/g) || []).length;
 
     fns.push({
       name: rawName,
+      shortName,
       params,
-      startOffset,
+      headerPrefix,
+      fullHeader,
+      cudaRole: isGlobal ? 'global' : (isDevice ? 'device' : null),
+      startOffset: declStart,
       openBrace,
       closeBrace,
       fnLines: [fnStartLine, fnEndLine],
       elemBytes,
       restrict: ptrCount > 0 ? restrictCount >= ptrCount : true,
-      snippet: rawSrc.slice(startOffset, closeBrace + 1)
+      snippet: rawSrc.slice(declStart, closeBrace + 1)
     });
-    fnRe.lastIndex = closeBrace + 1;
+
+    i = closeBrace + 1;
   }
+
   return fns;
+}
+
+function extractFunctions(cleanSrc, rawSrc) {
+  return scanBraceBalancedFunctions(cleanSrc, rawSrc, { cudaOnly: false });
 }
 
 function extractLoopsInRange(cleanSrc, rawSrc, rangeStart, rangeEnd, fnMeta, structSizes) {
   const loops = [];
-  const forRe = /\bfor\s*\(/g;
-  forRe.lastIndex = rangeStart;
+  const loopRe = /\b(for|while)\s*\(/g;
+  loopRe.lastIndex = rangeStart;
   let m;
 
-  while ((m = forRe.exec(cleanSrc)) !== null) {
+  while ((m = loopRe.exec(cleanSrc)) !== null) {
     if (m.index >= rangeEnd) break;
+    const loopKind = m[1];
     const parenOpen = cleanSrc.indexOf('(', m.index);
     const parenClose = findMatchingParen(cleanSrc, parenOpen);
     const header = cleanSrc.slice(parenOpen + 1, parenClose).trim();
@@ -230,9 +427,17 @@ function extractLoopsInRange(cleanSrc, rawSrc, rangeStart, rangeEnd, fnMeta, str
     const loopClean = cleanSrc.slice(m.index, bodyEnd + 1);
     const loopRaw = rawSrc.slice(m.index, bodyEnd + 1);
 
+    // Only treat `while (...)` as a hardware loop when it contains array subscript indexing `arr[idx]`
+    if (loopKind === 'while' && !/[A-Za-z_]\w*\s*\[[^\]]+\]/.test(loopClean)) {
+      loopRe.lastIndex = bodyEnd + 1;
+      continue;
+    }
+
     // Drill down through nested `for` loops (2D & 3D nests like matmul i->j->k / i->k->j)
     let outerVar = null;
-    const hv = header.match(/(?:int|size_t|unsigned)?\s*([A-Za-z_]\w*)\s*=/);
+    const hv = loopKind === 'for'
+      ? header.match(/(?:int|size_t|unsigned)?\s*([A-Za-z_]\w*)\s*=/)
+      : header.match(/([A-Za-z_]\w*)\s*(?:<|<=|!=|>)/);
     if (hv) outerVar = hv[1];
 
     let nestDepth = 1;
@@ -385,7 +590,7 @@ function extractLoopsInRange(cleanSrc, rawSrc, rangeStart, rangeEnd, fnMeta, str
     });
 
     // Advance past outer loop so nested inner loops belong to this entry instead of duplicating
-    forRe.lastIndex = bodyEnd + 1;
+    loopRe.lastIndex = bodyEnd + 1;
   }
 
   return loops;
@@ -551,36 +756,63 @@ function extractCudaPhases(snippetClean, startLine, ctx) {
   return phases;
 }
 
+function hasSuspectFp64InCuda(snippetClean, params, elemBytes) {
+  if (elemBytes >= 8 || /\bdouble\b/.test(params || '')) return false;
+  // Strip preprocessor lines and string literals
+  const code = snippetClean
+    .split('\n')
+    .filter(l => !l.trim().startsWith('#'))
+    .join('\n')
+    .replace(/"(?:\\.|[^"\\])*"/g, '""');
+  // Unsuffixed decimal float literal (`1.0`, `0.5`, `1e-5`) without trailing `f`/`F`/`h`/`H`
+  const unsuffixedLiteral = /(?:^|[^A-Za-z0-9_.])(?:\d+\.\d+(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+)(?![fFhHuUlL\w])/;
+  if (unsuffixedLiteral.test(code)) return true;
+  // Double-precision math calls (`exp(`, `log(`, `sqrt(`, `sin(`, `cos(`) without `f` suffix / `__` intrinsic
+  const fp64MathCall = /(?<![A-Za-z0-9_])(?:exp|log|log2|log10|sqrt|rsqrt|sin|cos|tan|tanh|pow)\s*\(/;
+  return fp64MathCall.test(code);
+}
+
 export function parseCudaPreCompile(srcText, fileName = 'kernels.cu') {
   const raw = String(srcText || '').replace(/\r\n/g, '\n');
   const clean = stripCommentsPreserveLines(raw);
   const functions = [];
   const loops = [];
 
-  const kRe = /(?:^|\n)[ \t]*(?:template\s*<[^>]*>\s*)?(?:extern\s+"C"\s+)?__global__\s+(?:__launch_bounds__\s*\([^)]*\)\s+)?void\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*\{/g;
-  let km;
-  while ((km = kRe.exec(clean)) !== null) {
-    const name = km[1];
-    const params = km[2];
-    const openBrace = kRe.lastIndex - 1;
-    const closeBrace = findMatchingBrace(clean, openBrace);
-    const startOffset = km.index + (km[0].startsWith('\n') ? 1 : 0);
-    const startLine = lineAt(clean, startOffset);
-    const endLine = lineAt(clean, closeBrace);
-    const snippetRaw = raw.slice(startOffset, closeBrace + 1);
-    const snippetClean = clean.slice(startOffset, closeBrace + 1);
-    const elemBytes = inferElemBytes(params);
+  const cudaFns = scanBraceBalancedFunctions(clean, raw, { cudaOnly: true });
+
+  for (const fn of cudaFns) {
+    const name = fn.name;
+    const params = fn.params;
+    const [startLine, endLine] = fn.fnLines;
+    const snippetRaw = fn.snippet;
+    const snippetClean = clean.slice(fn.startOffset, fn.closeBrace + 1);
+    const elemBytes = fn.elemBytes;
+    const cudaRole = fn.cudaRole || 'global';
 
     // Mechanical CUDA PRE facts
     const mulM = snippetClean.match(/\[\s*[A-Za-z_]\w*\s*\*\s*(\d+)\s*\]/);
     const strideElems = mulM ? Math.max(1, parseInt(mulM[1], 10)) : 1;
     const hasWarpDivergence = /\bif\s*\([^)]*threadIdx\.[xyz]\s*(?:&\s*1|%\s*2)/.test(snippetClean);
-    const shDecl = snippetClean.match(/__shared__\s+(?:float|double|int|half|__half|__nv_bfloat16|nv_bfloat16)\s+([A-Za-z_]\w*)\s*\[\s*(\d+)\s*\]\s*\[\s*(\d+)\s*\]/);
-    const sharedCols = shDecl ? parseInt(shDecl[3], 10) : 0;
-    const hasColRead = shDecl
-      ? new RegExp(`\\b${shDecl[1]}\\s*\\[\\s*t?x\\s*\\]\\s*\\[\\s*t?y\\s*\\]`).test(snippetClean)
+
+    // Production shared memory: extern __shared__, literal 2D [R][C], or symbolic/padded 2D [BM][BN + PAD]
+    const isDynamicShared = /\bextern\s+__shared__\b/.test(snippetClean);
+    const shDecl2d = snippetClean.match(/__shared__\s+(?:[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)\s+([A-Za-z_]\w*)\s*\[\s*([^\]]+)\s*\]\s*\[\s*([^\]]+)\s*\]/);
+    const shColExpr = shDecl2d ? shDecl2d[3].trim() : '';
+    const literalCols = /^\d+$/.test(shColExpr) ? parseInt(shColExpr, 10) : 0;
+    const hasSymbolicPad = Boolean(
+      shColExpr && (
+        /\+\s*(?:1|PAD\w*|SKEW\w*)\s*$/i.test(shColExpr)
+        || (shDecl2d && new RegExp(`\\b${shDecl2d[1]}\\s*\\[[^\\]]*\\^[^\\]]*\\]`).test(snippetClean))
+      )
+    );
+    const sharedCols = literalCols;
+    const hasColRead = shDecl2d
+      ? new RegExp(`\\b${shDecl2d[1]}\\s*\\[\\s*t?x\\s*\\]\\s*\\[\\s*t?y\\s*\\]`).test(snippetClean)
       : false;
-    const bankConflictWay = (shDecl && hasColRead) ? gcd(sharedCols, 32) : 1;
+    const bankConflictWay = shDecl2d
+      ? (hasSymbolicPad ? 1 : (literalCols > 0 && hasColRead ? gcd(literalCols, 32) : 1))
+      : 1;
+
     const loopCountM = snippetClean.match(/\bfor\s*\([^;]*;\s*\w+\s*<\s*(\d+)/);
     const loopIters = loopCountM ? Math.max(1, parseInt(loopCountM[1], 10)) : 1;
 
@@ -589,13 +821,24 @@ export function parseCudaPreCompile(srcText, fileName = 'kernels.cu') {
     if (/\+[^+=]|\+=/.test(snippetClean.replace(/\+\+/g, ''))) ops.push('add');
     if (hasWarpDivergence) ops.push('branch');
 
-    const effectiveStride = shDecl ? 1 : strideElems;
+    const hasShared = Boolean(shDecl2d || isDynamicShared);
+    const effectiveStride = hasShared ? 1 : strideElems;
     const sourceHash = hashSource(snippetRaw);
     const intentionalContract = hasIntentionalPragma(raw, startLine, endLine);
-    const { sharedPadSafe, sharedPadBlockReason } = checkSharedPadSafety(snippetClean, shDecl);
+    const hasSuspectFp64Literal = hasSuspectFp64InCuda(snippetClean, params, elemBytes);
+
+    let sharedPadSafe = null;
+    let sharedPadBlockReason = null;
+    if (isDynamicShared && !shDecl2d) {
+      sharedPadSafe = false;
+      sharedPadBlockReason = 'dynamic extern __shared__ slice layout managed by launch smem bytes';
+    } else if (shDecl2d) {
+      ({ sharedPadSafe, sharedPadBlockReason } = checkSharedPadSafety(snippetClean, shDecl2d));
+    }
 
     functions.push({
       name,
+      cudaRole,
       fnLines: [startLine, endLine],
       sourceHash,
       restrict: true,
@@ -604,15 +847,25 @@ export function parseCudaPreCompile(srcText, fileName = 'kernels.cu') {
     });
 
     const phases = extractCudaPhases(snippetClean, startLine, {
-      sharedName: shDecl ? shDecl[1] : null,
+      sharedName: shDecl2d ? shDecl2d[1] : null,
       bankConflictWay,
       intentionalContract
     });
+
+    const shape = isDynamicShared && !shDecl2d
+      ? 'dynamic-shared'
+      : (shDecl2d ? 'shared-tile' : (cudaRole === 'device' ? 'gpu-device' : 'gpu-map'));
+    const layoutOrder = isDynamicShared && !shDecl2d
+      ? 'dynamic-shared'
+      : (shDecl2d
+        ? (bankConflictWay > 1 ? `bank-${bankConflictWay}` : 'bank-padded')
+        : (effectiveStride > 1 ? 'strided' : 'coalesced'));
 
     loops.push({
       id: `${name}#L${startLine}`,
       fnName: name,
       targetKind: 'gpu',
+      cudaRole,
       loopIndex: 0,
       sourceHash,
       loopHash: sourceHash,
@@ -624,14 +877,13 @@ export function parseCudaPreCompile(srcText, fileName = 'kernels.cu') {
       },
       phases,
       preCompile: {
-        shape: shDecl ? 'shared-tile' : 'gpu-map',
-        dims: shDecl ? 2 : 1,
+        shape,
+        cudaRole,
+        dims: shDecl2d ? 2 : 1,
         nestDepth: 1,
-        layoutOrder: shDecl
-          ? (bankConflictWay > 1 ? `bank-${bankConflictWay}` : 'bank-padded')
-          : (effectiveStride > 1 ? 'strided' : 'coalesced'),
-        expr: `${name}<<<grid, block>>>`,
-        inputs: [shDecl ? 'shared' : 'global'],
+        layoutOrder,
+        expr: cudaRole === 'device' ? `__device__ ${name}(...)` : `${name}<<<grid, block>>>`,
+        inputs: [hasShared ? 'shared' : 'global'],
         output: 'out',
         ops,
         hasBranch: hasWarpDivergence,
@@ -646,11 +898,10 @@ export function parseCudaPreCompile(srcText, fileName = 'kernels.cu') {
         sharedPadSafe,
         sharedPadBlockReason,
         intentionalContract,
+        hasSuspectFp64Literal,
         loopIters
       }
     });
-
-    kRe.lastIndex = closeBrace + 1;
   }
 
   return { fileName, targetKind: 'gpu', functions, loops };

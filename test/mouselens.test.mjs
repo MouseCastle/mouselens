@@ -24,6 +24,7 @@ import {
   getCudaSmSpec,
   computeIdealLanes,
   resolveCompileContext,
+  extractCompileFlags,
   formatFlagsForAdapter,
   expandResponseFiles,
   parseClangRemarks,
@@ -33,6 +34,12 @@ import {
   parseDwarfAsm,
   parsePtxEntries,
   resolveKernelKey,
+  resolveKernelSpecializations,
+  formatTemplateSpecLabel,
+  matchCudaKernelPost,
+  parseCuobjdumpResourceUsage,
+  parseObjdumpDisassembly,
+  filterLoopsForDisplay,
   computePostDelta,
   computeContractDrift,
   computeLoopDelta,
@@ -1487,5 +1494,291 @@ describe('mouselens v0.4.3 · Semantic & Data-Contract Integrity Suite', () => {
     assert.equal(interchangeDelta.contractStatus, 'preserved');
     assert.equal(interchangeDelta.contractWarnings.length, 0);
     assert.match(interchangeDelta.inlineBadge, /✓ contract-safe/);
+  });
+});
+
+describe('mouselens v0.5.0 · Large-Codebase & Production Kernel Readiness Suite', () => {
+  it('parses arbitrary C++ return types/export macros, while loops, __device__ helpers, dynamic/padded __shared__, and suspect FP64 literals', () => {
+    const prodCpp = [
+      'template <typename T>',
+      'TORCH_API at::Tensor aten_scale_add(const T* __restrict src, T* __restrict dst, int n) {',
+      '  for (int i = 0; i < n; ++i) dst[i] = src[i] * 2.0f;',
+      '  return at::Tensor();',
+      '}',
+      'C10_HOST_DEVICE ggml_tensor* ggml_vec_while(const float* __restrict a, float* __restrict b, int n) {',
+      '  int i = 0;',
+      '  while (i < n) { b[i] = a[i] + 1.0f; ++i; }',
+      '  return nullptr;',
+      '}',
+      'absl::StatusOr<std::vector<float>> status_reduce(const float* __restrict x, int n) {',
+      '  float s = 0.0f;',
+      '  for (int i = 0; i < n; ++i) s += x[i];',
+      '  return std::vector<float>{s};',
+      '}'
+    ].join('\n');
+    const cppPre = analyzePre(prodCpp, { fileName: 'prod_ops.cpp' });
+    assert.equal(cppPre.loops.length, 3, `Expected 3 loops across arbitrary-type C++ functions, got ${cppPre.loops.length}`);
+    assert.equal(cppPre.loops[0].fnName, 'aten_scale_add');
+    assert.equal(cppPre.loops[1].fnName, 'ggml_vec_while');
+    assert.equal(cppPre.loops[2].fnName, 'status_reduce');
+
+    const prodCuh = [
+      '__device__ __forceinline__ float silu_fp64_trap(const __half* __restrict__ x, int i) {',
+      '  float v = __half2float(x[i]);',
+      '  return v / (1.0 + exp(-v));',
+      '}',
+      'template <int BM, int BN>',
+      '__global__ void padded_tile_kernel(const __half* __restrict__ in, __half* __restrict__ out) {',
+      '  __shared__ __half tile[BM][BN + 1];',
+      '  int tx = threadIdx.x; int ty = threadIdx.y;',
+      '  tile[ty][tx] = in[ty * BN + tx];',
+      '  __syncthreads();',
+      '  out[ty * BN + tx] = tile[tx][ty];',
+      '}',
+      '__global__ void dyn_smem_kernel(const float* __restrict__ in, float* __restrict__ out) {',
+      '  extern __shared__ float dyn_buf[];',
+      '  int tx = threadIdx.x;',
+      '  dyn_buf[tx] = in[tx];',
+      '  __syncthreads();',
+      '  out[tx] = dyn_buf[tx];',
+      '}'
+    ].join('\n');
+    const cuPre = analyzePre(prodCuh, { fileName: 'prod_kernels.cuh' });
+    assert.equal(cuPre.targetKind, 'gpu');
+    assert.equal(cuPre.loops.length, 3, `Expected 3 GPU entries (1 __device__ + 2 __global__), got ${cuPre.loops.length}`);
+
+    const devFn = cuPre.loops.find(l => l.fnName === 'silu_fp64_trap');
+    assert.equal(devFn.preCompile.cudaRole, 'device');
+    assert.equal(devFn.preCompile.hasSuspectFp64Literal, true);
+
+    const padFn = cuPre.loops.find(l => l.fnName === 'padded_tile_kernel');
+    assert.equal(padFn.preCompile.cudaRole, 'global');
+    assert.equal(padFn.preCompile.layoutOrder, 'bank-padded');
+    assert.equal(padFn.preCompile.bankConflictWay, 1);
+
+    const dynFn = cuPre.loops.find(l => l.fnName === 'dyn_smem_kernel');
+    assert.equal(dynFn.preCompile.shape, 'dynamic-shared');
+    assert.equal(dynFn.preCompile.sharedPadSafe, false);
+    assert.match(dynFn.preCompile.sharedPadBlockReason, /extern __shared__/);
+  });
+
+  it('aggregates multi-template CUDA specializations worst-first and decodes readable Itanium labels', () => {
+    const m1 = '_Z11gemm_kernelI6__halfLi64EEvPKT_PS1_i';
+    const m2 = '_Z11gemm_kernelI6__halfLi128EEvPKT_PS1_i';
+    const m3 = '_Z11gemm_kernelI13__nv_bfloat16Li128EEvPKT_PS1_i';
+    assert.equal(formatTemplateSpecLabel(m1, 'gemm_kernel'), '<fp16, 64>');
+    assert.equal(formatTemplateSpecLabel(m2, 'gemm_kernel'), '<fp16, 128>');
+    assert.equal(formatTemplateSpecLabel(m3, 'gemm_kernel'), '<bf16, 128>');
+
+    const ptx = [
+      '.file 1 "gemm.cu"',
+      `.visible .entry ${m1}(.param .u64 p0) {`,
+      '  .loc 1 4 1',
+      '  fma.rn.f16x2 %r1, %r2, %r3, %r4;',
+      '}',
+      `.visible .entry ${m2}(.param .u64 p0) {`,
+      '  .loc 1 4 1',
+      '  fma.rn.f16x2 %r1, %r2, %r3, %r4;',
+      '}',
+      `.visible .entry ${m3}(.param .u64 p0) {`,
+      '  .loc 1 4 1',
+      '  st.local.f32 [%SPL+0], %f1;',
+      '  fma.rn.f32 %f2, %f3, %f4, %f5;',
+      '}'
+    ].join('\n');
+    const ptxBlocks = parsePtxEntries(ptx, 'gemm.cu');
+    const ptxasMap = new Map([
+      [m1, { registers: 48, spillStoreBytes: 0, spillLoadBytes: 0, spillBytes: 0, smemBytes: 4096 }],
+      [m2, { registers: 96, spillStoreBytes: 0, spillLoadBytes: 0, spillBytes: 0, smemBytes: 8192 }],
+      [m3, { registers: 168, spillStoreBytes: 32, spillLoadBytes: 32, spillBytes: 64, smemBytes: 16384 }]
+    ]);
+    const loop = {
+      fnName: 'gemm_kernel',
+      source: { fnLines: [1, 10], loopLines: [1, 10], innerLoopLine: 1 },
+      preCompile: { cudaRole: 'global', elemBytes: 2, strideElems: 1, bankConflictWay: 1, hasBranch: false, hasSync: true }
+    };
+    const post = matchCudaKernelPost(loop, { ptxBlocks, ptxasMap, arch: 'sm_86', compiler: 'nvcc sm_86' });
+    assert.equal(post.status, 'observed');
+    assert.equal(post.spillBytes, 64, 'Worst-case spilling specialization must surface at top level');
+    assert.equal(post.registers, 168);
+    assert.equal(post.specSummary.total, 3);
+    assert.equal(post.specSummary.spilling, 1);
+    assert.equal(post.specSummary.worstLabel, '<bf16, 128>');
+    assert.equal(post.specializations.length, 3);
+    assert.equal(post.specializations[0].label, '<bf16, 128>');
+    assert.equal(post.specializations[0].spillBytes, 64);
+    assert.equal(post.bottleneck.primary, 'reg-spill');
+  });
+
+  it('projects inlined .cuh __device__ PTX via .loc and detects fp64-trap, spillLines, and scalarized-load', () => {
+    const cuhSrc = [
+      '#pragma once',
+      '__device__ __forceinline__ void fast_act_dev(const __half* __restrict__ in, __half* __restrict__ out, int i) {',
+      '  float a = __half2float(in[i]);',
+      '  float y = a * 0.5 + 1.0;',
+      '  out[i] = __float2half(y);',
+      '}'
+    ].join('\n');
+    const pre = analyzePre(cuhSrc, { fileName: 'ops.cuh' });
+    assert.equal(pre.loops.length, 1);
+    const devLoop = pre.loops[0];
+    assert.equal(devLoop.preCompile.cudaRole, 'device');
+
+    const ptxWithInlinedCuh = [
+      '.file 1 "caller.cu"',
+      '.file 2 "ops.cuh"',
+      '.visible .entry _Z12caller_entryPK6__halfPS_i(.param .u64 p0) {',
+      '  .loc 1 20 1',
+      '  ld.global.v4.u32 {%r1,%r2,%r3,%r4}, [%rd1];',
+      '  .loc 2 3 1',
+      '  ld.global.u16 %rs1, [%rd2];',
+      '  ld.global.u16 %rs2, [%rd2+2];',
+      '  ld.global.u16 %rs3, [%rd2+4];',
+      '  ld.global.u16 %rs4, [%rd2+6];',
+      '  .loc 2 4 1',
+      '  fma.rn.f64 %fd1, %fd2, %fd3, %fd4;',
+      '  .loc 2 5 1',
+      '  st.local.f32 [%SPL+0], %f1;',
+      '}'
+    ].join('\n');
+    const ptxBlocks = parsePtxEntries(ptxWithInlinedCuh, 'ops.cuh');
+    const ptxasMap = new Map([
+      ['_Z12caller_entryPK6__halfPS_i', { registers: 32, spillStoreBytes: 0, spillLoadBytes: 0, spillBytes: 0, smemBytes: 0 }]
+    ]);
+    const post = matchCudaKernelPost(devLoop, { ptxBlocks, ptxasMap, arch: 'sm_86', compiler: 'nvcc sm_86' });
+    assert.equal(post.status, 'observed');
+    assert.ok(post.asmLines.length > 0 && post.asmLines.every(a => a.srcLine >= 2 && a.srcLine <= 6), 'PTX asmLines must be sliced strictly to .cuh __device__ lines');
+    assert.equal(post.fp64Ops, 1);
+    assert.deepEqual(post.fp64Lines, [4]);
+    assert.deepEqual(post.spillLines, [5]);
+    assert.equal(post.scalarizedGlobalLoad, true);
+    assert.equal(post.bottleneck.primary, 'fp64-trap');
+
+    const fixes = computeFixHints({ pre: devLoop.preCompile, post, targetKind: 'gpu' });
+    const fp64Fix = fixes.find(f => f.id === 'gpu-fp64-trap');
+    assert.ok(fp64Fix, 'Expected gpu-fp64-trap fix hint');
+    assert.equal(fp64Fix.safety, 'GUARD_PRECISION');
+    assert.equal(fp64Fix.labelPrefix, 'Tradeoff [fp-contract]');
+
+    const scalarFix = fixes.find(f => f.id === 'gpu-scalarized-load');
+    assert.ok(scalarFix, 'Expected gpu-scalarized-load fix hint');
+    assert.equal(scalarFix.safety, 'GUARD_ALIGN');
+    assert.equal(scalarFix.labelPrefix, 'Fix [align-contract]');
+  });
+
+  it('extracts CMake outputObjectPath cleanly, parses cuobjdump & objdump disassembly, and hits .mouselens/cache on repeat compile', async () => {
+    const flags = extractCompileFlags({
+      directory: '/repo/build',
+      file: '/repo/src/k.cpp',
+      command: 'clang++ -O3 -I../include -DFAST=1 -o CMakeFiles/k.dir/k.cpp.o -c /repo/src/k.cpp'
+    });
+    assert.equal(flags.outputObjectPath, path.resolve('/repo/build', 'CMakeFiles/k.dir/k.cpp.o'));
+    const cliFlags = formatFlagsForAdapter(flags, 'clang');
+    assert.equal(cliFlags.includes('-o'), false, 'Compiler flags must not leak -o output object flag');
+
+    // Parse cuobjdump --dump-resource-usage
+    const cuobjRes = [
+      'Function _Z10matmul_f16P6__half:',
+      '  REG:64 STACK:0 SHARED:8192 LOCAL:16 CONSTANT[0]:380',
+      'Function simple_add:',
+      '  REG:16 STACK:0 SHARED:0 LOCAL:0'
+    ].join('\n');
+    const resMap = parseCuobjdumpResourceUsage(cuobjRes);
+    assert.equal(resMap.get('_Z10matmul_f16P6__half').registers, 64);
+    assert.equal(resMap.get('_Z10matmul_f16P6__half').smemBytes, 8192);
+    assert.equal(resMap.get('_Z10matmul_f16P6__half').spillBytes, 16);
+    assert.equal(resMap.get('simple_add').registers, 16);
+
+    // Parse objdump -d -l
+    const objdumpOut = [
+      '0000000000000000 <_Z7add_vecPfPKfi>:',
+      '/repo/src/vec.cpp:12',
+      '  10:\tc5 fc 10 04 86       \tvmovups (%rsi,%rax,4),%ymm0',
+      '  15:\tc5 fc 58 04 87       \tvaddps (%rdi,%rax,4),%ymm0,%ymm0',
+      '  1a:\tc5 fc 11 04 87       \tvmovups %ymm0,(%rdi,%rax,4)'
+    ].join('\n');
+    const parsedObj = parseObjdumpDisassembly(objdumpOut, ['/repo/src/vec.cpp', 'vec.cpp']);
+    const line12Insns = parsedObj.instructions.filter(i => i.srcLine === 12);
+    assert.equal(line12Insns.length, 3);
+    assert.match(line12Insns[0].text, /vmovups/);
+
+    // Disk cache hit test (.mouselens/cache) when a CPU compiler is available
+    if (hasMsvc() || hasClang() || hasGcc()) {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mouselens-cache-'));
+      try {
+        const src = [
+          'void cache_add(const float* __restrict a, const float* __restrict b, float* __restrict c, int n) {',
+          '  for (int i = 0; i < n; ++i) c[i] = a[i] + b[i];',
+          '}'
+        ].join('\n');
+        const srcPath = path.join(tmpDir, 'cache_add.cpp');
+        fs.writeFileSync(srcPath, src, 'utf8');
+
+        const r1 = await analyzePostAsync(src, { fileName: 'cache_add.cpp', sourcePath: srcPath, workspaceRoot: tmpDir, profiles: ['precise'] });
+        assert.equal(r1.cacheHit, false);
+
+        const r2 = await analyzePostAsync(src, { fileName: 'cache_add.cpp', sourcePath: srcPath, workspaceRoot: tmpDir, profiles: ['precise'] });
+        assert.equal(r2.cacheHit, true, 'Repeat unchanged compile must hit .mouselens/cache');
+        assert.equal(r2.loops.length, r1.loops.length);
+
+        const r3 = await analyzePostAsync(src, { fileName: 'cache_add.cpp', sourcePath: srcPath, workspaceRoot: tmpDir, profiles: ['precise'], forceRecompile: true });
+        assert.equal(r3.cacheHit, false, 'forceRecompile: true must bypass disk cache');
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it('gates large-file badge density in smart mode while preserving cursor scope, critical hotspots, and small files', () => {
+    const chunks = [];
+    for (let k = 0; k < 35; k++) {
+      const strideExpr = k === 5 ? 'b[i * 8]' : 'b[i]';
+      chunks.push([
+        `void fn_${k}(const float* __restrict a, const float* __restrict b, float* __restrict c, int n) {`,
+        `  for (int i = 0; i < n; ++i) c[i] = a[i] + ${strideExpr};`,
+        `}`
+      ].join('\n'));
+    }
+    const bigSrc = chunks.join('\n');
+    const bigPre = analyzePre(bigSrc, { fileName: 'big_kernel.cpp' });
+    assert.equal(bigPre.loops.length, 35);
+
+    const fn20Loop = bigPre.loops.find(l => l.fnName === 'fn_20');
+    const fn30Loop = bigPre.loops.find(l => l.fnName === 'fn_30');
+    const fn5Loop = bigPre.loops.find(l => l.fnName === 'fn_5');
+    const overlayEntries = [
+      { file: 'big_kernel.cpp', line: fn30Loop.source.innerLoopLine, pctTime: 48.0, critical: true, tag: 'HOT 48%' }
+    ];
+
+    const smartRes = filterLoopsForDisplay(bigPre.loops, {
+      mode: 'smart',
+      maxBadges: 14,
+      cursorLine: fn20Loop.source.innerLoopLine,
+      overlayEntries
+    });
+    assert.equal(smartRes.totalCount, 35);
+    assert.ok(smartRes.visibleLoops.length <= 14, `Expected <= 14 visible badges, got ${smartRes.visibleLoops.length}`);
+    assert.ok(smartRes.hiddenCount >= 21);
+    assert.ok(smartRes.visibleLoops.some(l => l.fnName === 'fn_20'), 'Cursor-function loop must stay visible');
+    assert.ok(smartRes.visibleLoops.some(l => l.fnName === 'fn_30'), 'Critical profiler hotspot loop must stay visible');
+    assert.ok(smartRes.visibleLoops.some(l => l.fnName === 'fn_5'), 'High-severity strided loop must stay visible');
+
+    const cursorOnly = filterLoopsForDisplay(bigPre.loops, {
+      mode: 'cursorFunctionOnly',
+      maxBadges: 14,
+      cursorLine: fn20Loop.source.innerLoopLine
+    });
+    assert.equal(cursorOnly.visibleLoops.length, 1);
+    assert.equal(cursorOnly.visibleLoops[0].fnName, 'fn_20');
+
+    const allRes = filterLoopsForDisplay(bigPre.loops, { mode: 'all', maxBadges: 14, cursorLine: 1 });
+    assert.equal(allRes.visibleLoops.length, 35);
+    assert.equal(allRes.hiddenCount, 0);
+
+    // Small file (<= 12 loops) must remain 100% untouched in smart mode
+    const smallPre = analyzePre(fs.readFileSync(EXAMPLES_CPP, 'utf8'), { fileName: 'kernels.cpp' });
+    const smallRes = filterLoopsForDisplay(smallPre.loops, { mode: 'smart', maxBadges: 14, cursorLine: 1 });
+    assert.equal(smallRes.visibleLoops.length, smallPre.loops.length);
+    assert.equal(smallRes.hiddenCount, 0);
   });
 });

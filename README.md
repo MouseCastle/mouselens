@@ -4,12 +4,12 @@
 
 `mouselens` brings **Compiler Explorer + Nsight/perf + Before/After Optimization Diff** directly into the editor without leaving your code. It contrasts what a loop **mechanically implies before compilation** (`PRE`, 0 ms) against what the compiler **actually emitted** (`POST`: MSVC, Clang, GCC, CUDA `nvcc`), overlays real runtime profiler data (`.mouselens/overlay.json`), and tracks **Before/After Baseline Deltas** (`⚡ Δ 1×→8× · regs 54→36 · spill 24B→0B` / `⚠ REGRESSION`).
 
-## Key Capabilities (v0.4.0)
-- **Real Repository & Header Support (`compile_commands.json` + `@response.rsp` + `.h/.hpp/.cuh` Host TU)**: Auto-discovers CMake/Ninja/Bear `compile_commands.json`, recursively expands `@response.rsp` files, borrows host `.cpp`/`.cu` TU contexts with shadow include dirs for unsaved `.h`/`.hpp`/`.cuh` headers, and dispatches asynchronously across **MSVC**, **Clang** (`-g1 -Rpass`), **GCC** (`-g1 -fopt-info-vec-all`), and single-pass **CUDA `nvcc -ptx` + `ptxas -v`** (with C++ name-mangled & TensorCore/FP16/SM75–90 support).
-- **Pin Baseline (Manual & Git HEAD) + 3-Axis Ghost Markers**: Pin the current snapshot (`📌`) or compile directly from `git show HEAD:<file>` (`mouselens.pinBaselineFromGitHead`, persisted in `workspaceState`), inspect inline deltas (`⚡ Δ 1×→8× · regs 54→36 · spill 24B→0B` / `⚠ REGRESSION`), and see Before→After vertical ghost markers (`|`) on all 3 hardware baseline gauges.
-- **Cursor-Focus Phase Lens (`activeLoopOnly`) & Deterministic Quick Fixes**: Defaults `mouselens.phaseBadgesMode` to `"activeLoopOnly"` so inner `shared`/`index`/`copy`/`sync`/`compute` badges expand only inside the cursor's active loop/kernel, with 1-click Quick Fixes (`Ctrl+.`) and cursor-synced ASM/PTX line highlighting.
-- **Dynamic Hardware Peak Baselines**: Adapts SIMD peak lanes dynamically (`NEON 4/4`, `AVX2 fp64 4/4`, `AVX2 fp32 8/8`, `AVX-512 16/16`) and modern CUDA SM ceilings (`sm_75` through `sm_90` Hopper H100).
-- **External Profiler Overlay, ±20 Drift Tracking & Python Runtime Hover SVG**: Watches `.mouselens/overlay.json` (imported via CLI or 1-click `mouselens.importReport` for `ncu`, `perf`, and all `mousetrap --json` modes), re-anchors drifted lines within `±20` lines, and renders a 3-axis Runtime Hover SVG on `.py` and overlay lines.
+## Key Capabilities (v0.5.0)
+- **Production C++/CUDA Readiness (`pre-ast.mjs` + Template Matrix + `.cuh` `__device__` Projection)**: Brace-balanced scanner handles arbitrary qualified/templated return types (`at::Tensor`, `ggml_tensor*`, `absl::StatusOr<...>`), export macros (`TORCH_API`, `C10_HOST_DEVICE`), `while` array loops, `__global__` & `__device__` CUDA kernels, `extern __shared__` & padded symbolic tiles (`[BM][BN + 1]`). Multi-template CUDA instantiations are ranked worst-first (`Specs:` table in Hover) so spilling specializations never hide behind clean ones, while `.cuh` `__device__` PTX `.loc` projection flags `fp64-trap`, `scalarized-load`, and exact `spillLines`.
+- **Prebuilt CMake Artifact Fast-Path (`<100ms`) & Disk Cache**: Auto-discovers CMake/Ninja/Bear `compile_commands.json` (plus `@response.rsp` & `.h/.hpp/.cuh` host TU borrowing), inspects fresh prebuilt `.cu.o`/`.o` artifacts via `cuobjdump`/`objdump -d -l` in `<100ms`, and caches compiled IR in `.mouselens/cache` (`sha256` 32-entry LRU) alongside async **MSVC**, **Clang**, **GCC**, and single-pass **CUDA `nvcc -ptx` + `ptxas -v`**.
+- **Semantic & Data-Contract Guardrails + Pin Baseline (Manual & Git HEAD)**: Classifies recommendations by safety (`Fix [local-safe]`, `Blocked [unsafe]`, `Tradeoff [data|fp|alias-contract]`, `Fix [align-contract]`), supports `// mouselens: intentional` pragmas, tracks Before/After deltas & contract drift (`⚠ verify-contract` / `✓ contract-safe`), and renders vertical ghost markers (`|`) on all 3 hardware baseline gauges.
+- **Smart Large-File Density Gating & Cursor-Focus Phase Lens**: `mouselens.lensDensity` (`"smart"` default) keeps 3,000+ line files readable by prioritizing cursor-scope, critical hotspots, and high-severity bottlenecks (`<= 14` badges) while keeping small files (`<= 12` loops) untouched, paired with `mouselens.phaseBadgesMode` (`"activeLoopOnly"`), 1-click Quick Fixes (`Ctrl+.`), and cursor-synced ASM/PTX highlighting.
+- **Standalone Multi-Version Profiler Overlays & Python Runtime Hover SVG**: Directly imports **Nsight Compute (`ncu` CSV)**, **Linux `perf`**, **PyTorch Kineto**, **`py-spy` Speedscope**, **Scalene 1.x/2.x**, and **`mousetrap --json`** into `.mouselens/overlay.json` with `schemaHealth` diagnostics, `±20`-line drift re-anchoring, and 3-axis Runtime Hover SVGs on `.py` and overlay lines.
 
 ## Architecture
 
@@ -19,12 +19,14 @@ mouselens/
 │   ├── core/               # Pure Node ESM engine (zero VS Code deps)
 │   │   ├── ir.mjs          # Hardware-Execution IR v0.3 (CPU SIMD + CUDA GPU SM)
 │   │   ├── pre-ast.mjs     # Mechanical C/C++ (multi-loop, 3D nest, AoS) & CUDA parser + line phases
-│   │   ├── compile-db.mjs  # compile_commands.json auto-discovery & flag inheritance
-│   │   ├── delta.mjs       # Before/After Baseline Snapshot delta & regression detector
-│   │   ├── fixes.mjs       # Deterministic mechanical fix-hint & Quick Fix generator
+│   │   ├── compile-db.mjs  # compile_commands.json auto-discovery, @rsp & outputObjectPath extraction
+│   │   ├── artifact-fastpath.mjs # Prebuilt CMake .cu.o/.o fast-path (`cuobjdump` / `objdump -d -l`)
+│   │   ├── scope-filter.mjs # Smart large-file badge density gating (`smart` / `cursorFunctionOnly` / `all`)
+│   │   ├── delta.mjs       # Before/After Baseline Snapshot delta, regression & contract-drift detector
+│   │   ├── fixes.mjs       # Contract-aware deterministic fix-hint & Quick Fix generator
 │   │   ├── overlay.mjs     # .mouselens/overlay.json Critical-Path, ±20 drift re-anchoring & Python loader
-│   │   ├── importers.mjs   # Nsight Compute (ncu CSV), Linux perf, and mousetrap JSON importers
-│   │   ├── proc.mjs        # Sync & AbortSignal-cancellable async process runner
+│   │   ├── importers.mjs   # Multi-version ncu CSV, perf, Kineto, Speedscope, Scalene & mousetrap importers
+│   │   ├── proc.mjs        # Locale-pinned sync & AbortSignal-cancellable async process runner
 │   │   └── adapters/
 │   │       ├── dwarf-asm.mjs # DWARF v4/v5 .file/.loc target filter & per-loop x86/NEON ASM analyzer
 │   │       ├── msvc.mjs    # Real MSVC cl.exe (/O2 /arch:AVX2 /Qvec-report:2 /FAs) + line-mapped ASM
@@ -47,7 +49,7 @@ mouselens/
 ## Quick Start
 
 ```bash
-# Run full test suite (40 tests: PRE AST, MSVC, Clang/GCC, CUDA nvcc, headers, contract guardrails, Kineto/Speedscope/Scalene/ncu/perf, VSIX)
+# Run full test suite (45 tests: PRE AST, MSVC, Clang/GCC, CUDA nvcc, template matrix, .cuh __device__, fast-path/cache, density gating, contract guardrails, profilers, VSIX)
 npm test
 
 # Inspect CPU or CUDA kernels from the CLI
@@ -71,7 +73,7 @@ npm run serve:cuda
 npm run package:vsix
 
 # Install into your local VS Code
-code --install-extension dist/mouselens-vscode-0.4.3.vsix
+code --install-extension dist/mouselens-vscode-0.5.0.vsix
 ```
 
 - **Shortcuts & Commands**:
@@ -79,7 +81,7 @@ code --install-extension dist/mouselens-vscode-0.4.3.vsix
   - 📌 / Git-compare title buttons: **Pin Current Snapshot as Baseline**, **Pin Baseline from Git HEAD** (`mouselens.pinBaselineFromGitHead`), and **Clear Pinned Baseline**
   - `Ctrl+.` on highlighted bottleneck lines: **mouselens Quick Fix** (FP32/FP16/BF16 shared padding, `__launch_bounds__`, `/fp:fast`)
   - Command Palette: **Import Profiler Report** (`mouselens.importReport`), **Cycle Phase Badges Mode** (`mouselens.togglePhaseBadges`), **Toggle CPU Compiler Profile**
-- **Settings**: `mouselens.compiler` (`auto|msvc|clang|gcc`), `mouselens.compileCommandsPath`, `mouselens.defaultCpuProfile`, `mouselens.cudaArch`, `mouselens.msvcPath`, `mouselens.clangPath`, `mouselens.gccPath`, `mouselens.nvccPath`, `mouselens.autoCompileOnSave`, `mouselens.phaseBadgesMode` (`activeLoopOnly|all|warningsOnly|off`).
+- **Settings**: `mouselens.compiler` (`auto|msvc|clang|gcc`), `mouselens.compileCommandsPath`, `mouselens.defaultCpuProfile`, `mouselens.cudaArch`, `mouselens.msvcPath`, `mouselens.clangPath`, `mouselens.gccPath`, `mouselens.nvccPath`, `mouselens.autoCompileOnSave`, `mouselens.phaseBadgesMode` (`activeLoopOnly|all|warningsOnly|off`), `mouselens.lensDensity` (`smart|all|cursorFunctionOnly`).
 
 ## Companion Ecosystem
 - **mousepeek**: Code structure exploration (CLI/MCP)

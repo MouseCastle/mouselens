@@ -10,7 +10,8 @@ const LABEL_PREFIX = {
   BLOCK_UNSAFE: 'Blocked [unsafe]',
   CONTRACT_LAYOUT: 'Tradeoff [data-contract]',
   GUARD_PRECISION: 'Tradeoff [fp-contract]',
-  GUARD_ALIAS: 'Tradeoff [alias-contract]'
+  GUARD_ALIAS: 'Tradeoff [alias-contract]',
+  GUARD_ALIGN: 'Fix [align-contract]'
 };
 
 function makeHint(safety, fields) {
@@ -66,6 +67,27 @@ export function computeFixHints({ pre, post, targetKind = 'cpu' } = {}) {
     }
 
     const primary = post?.bottleneck?.primary || '';
+    if (primary === 'fp64-trap' || (post?.fp64Ops > 0 && (pre?.elemBytes || 4) < 8)) {
+      const lnInfo = post?.fp64Lines?.length ? ` (L${post.fp64Lines.join(', L')})` : '';
+      hints.push(makeHint('GUARD_PRECISION', {
+        id: 'gpu-fp64-trap',
+        severity: 'warn',
+        title: `Accidental FP64 instruction in FP16/FP32 kernel${lnInfo}`,
+        short: `Accidental FP64 instruction in FP16/FP32 kernel (1/64th throughput)${lnInfo} — suffix literals with 'f' (1.0f) and use __expf/sqrtf`,
+        editKind: null
+      }));
+    }
+
+    if (primary === 'scalarized-load' || post?.scalarizedGlobalLoad) {
+      hints.push(makeHint('GUARD_ALIGN', {
+        id: 'gpu-scalarized-load',
+        severity: 'warn',
+        title: 'Vectorize narrow FP16/BF16/INT8 global loads (verify 16B pointer alignment)',
+        short: 'Use 128-bit aligned pack float4 / int4 / half2 or __align__(16) — verify caller pointer 16B alignment',
+        editKind: null
+      }));
+    }
+
     if (primary === 'warp-divergence' || pre?.hasBranch) {
       hints.push(makeHint('SAFE_LOCAL', {
         id: 'gpu-warp-diverge',

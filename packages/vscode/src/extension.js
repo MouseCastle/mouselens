@@ -177,7 +177,8 @@ async function activate(context) {
       compileCommandsPath: String(cfg.get('compileCommandsPath', '') || '').trim(),
       autoCompileOnSave: Boolean(cfg.get('autoCompileOnSave', false)),
       showPhaseBadges: Boolean(cfg.get('showPhaseBadges', true)),
-      phaseBadgesMode: String(cfg.get('phaseBadgesMode', 'activeLoopOnly') || 'activeLoopOnly')
+      phaseBadgesMode: String(cfg.get('phaseBadgesMode', 'activeLoopOnly') || 'activeLoopOnly'),
+      lensDensity: String(cfg.get('lensDensity', 'smart') || 'smart')
     };
   }
 
@@ -191,6 +192,9 @@ async function activate(context) {
   let activeProfile = getConfig().defaultCpuProfile;
   let phaseModeOverride = null;
   let lastActiveLoopId = null;
+  let lastActiveFnKey = null;
+  const densityStatusItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
+  densityStatusItem.tooltip = 'mouselens smart lens density (configure mouselens.lensDensity)';
   // Per-document state: { pre, compiledIr, baselineIr, baselineSource }
   const docCache = new Map();
   const BASELINE_STATE_KEY = 'mouselens.baselines.v1';
@@ -328,7 +332,32 @@ async function activate(context) {
 
     const docText = editor.document.getText();
     const decoratedLines = new Set();
-    const loopsToRender = getEffectiveLoops(entry, docText);
+    const allLoops = getEffectiveLoops(entry, docText);
+    const cursorLine = editor.selection ? (editor.selection.active.line + 1) : 0;
+    const fileOverlayEntries = overlay
+      ? core.getOverlayEntriesForFile(overlay, editor.document.fileName, wsRoot, docText)
+      : [];
+    const deltaById = new Map();
+    for (const lp of allLoops) {
+      const stTmp = resolveLoopState(entry, lp);
+      if (stTmp.delta) deltaById.set(lp.id, stTmp.delta);
+    }
+    const densityCfg = getConfig().lensDensity || 'smart';
+    const { visibleLoops: loopsToRender, hiddenCount, totalCount } = core.filterLoopsForDisplay(allLoops, {
+      mode: densityCfg,
+      maxBadges: 14,
+      cursorLine,
+      overlayEntries: fileOverlayEntries,
+      activeProfile,
+      deltaById
+    });
+    if (hiddenCount > 0) {
+      densityStatusItem.text = `$(eye) mouselens (${loopsToRender.length}/${totalCount} lenses)`;
+      densityStatusItem.show();
+    } else {
+      densityStatusItem.hide();
+    }
+
     for (const loop of loopsToRender) {
       const st = resolveLoopState(entry, loop);
       const lnIdx = Math.max(0, Math.min(loop.source.innerLoopLine - 1, editor.document.lineCount - 1));
@@ -392,7 +421,6 @@ async function activate(context) {
     }
 
     const phaseMode = resolvePhaseMode();
-    const cursorLine = editor.selection ? (editor.selection.active.line + 1) : 0;
     const activePhases = filterPhasesForMode(loopsToRender, cursorLine, phaseMode);
     for (const ph of activePhases) {
       if (decoratedLines.has(ph.line)) continue;
@@ -498,7 +526,14 @@ async function activate(context) {
           : '';
         const fixes = core.computeFixHints({ pre: st.pre, post: st.post, targetKind: st.targetKind });
         const fixLine = fixes.length > 0 ? `  \n**${fixes[0].labelPrefix || 'Fix'}:** \`${fixes[0].short}\`` : '';
-        md.appendMarkdown(`**mouselens** · ${preChip}  \n${postChip}${deltaChip}${contractLine}${fixLine}\n\n![mouselens scope](${uri})`);
+        let specTable = '';
+        if (st.post && !st.dirty && st.post.specSummary && st.post.specSummary.total > 1 && Array.isArray(st.post.specializations)) {
+          const rows = st.post.specializations.slice(0, 5).map(s =>
+            `| \`${s.label}\` | ${s.registers} | ${s.spillBytes}B | ${s.smemBytes}B | ${s.occupancyPct}% |`
+          ).join('\n');
+          specTable = `\n\n**Specs:** ${st.post.specSummary.total} instantiations · worst \`${st.post.specSummary.worstLabel}\`${st.post.specSummary.spilling > 0 ? ` (${st.post.specSummary.spilling} spilling)` : ''}\n\n| Spec | Regs | Spill | SMEM | Occ |\n|---|---:|---:|---:|---:|\n${rows}`;
+        }
+        md.appendMarkdown(`**mouselens** · ${preChip}  \n${postChip}${deltaChip}${contractLine}${fixLine}${specTable}\n\n![mouselens scope](${uri})`);
         return new vscode.Hover(md);
       }
     }
@@ -731,7 +766,7 @@ async function activate(context) {
   // 3. Commands: Non-blocking Cancellable Compile Current File & Toggle CPU Profile
   const activeCompiles = new Map();
 
-  async function compileEditor(ed) {
+  async function compileEditor(ed, { forceRecompile = false } = {}) {
     if (!ed || !isSupportedDoc(ed.document)) return;
     const docKey = ed.document.uri.toString();
     const prevCtrl = activeCompiles.get(docKey);
@@ -759,6 +794,8 @@ async function activate(context) {
         clangPath: cfg.clangPath,
         gccPath: cfg.gccPath,
         nvccPath: cfg.nvccPath,
+        usePrebuiltFastPath: !forceRecompile,
+        forceRecompile,
         signal: ctrl.signal
       });
       if (ctrl.signal.aborted) return;
@@ -774,7 +811,11 @@ async function activate(context) {
       pushToScopeWebview(ed);
       const elapsed = Date.now() - t0;
       const label = ir.targetKind === 'gpu' ? `CUDA ${ir.profiles[0]}` : `${ir.adapter || 'cpu'}:${activeProfile}`;
-      const dbTag = ir.compileCommandsUsed ? (ir.borrowedFromHostTu ? ' [header→host TU]' : ' [compile_commands.json]') : '';
+      const dbTag = ir.cacheHit
+        ? ' [cache]'
+        : (ir.artifactFastPath
+          ? ' [fast-path]'
+          : (ir.compileCommandsUsed ? (ir.borrowedFromHostTu ? ' [header→host TU]' : ' [compile_commands.json]') : ''));
       output.appendLine(`[${new Date().toISOString()}] Compiled ${fileName} (${ir.loops.length} ${ir.targetKind === 'gpu' ? 'kernels' : 'loops'}, ${label}${dbTag}) in ${elapsed}ms [${runtime.mode}]`);
       if (ir.schemaHealth && ir.schemaHealth.status !== 'ok') {
         const warnText = (ir.schemaHealth.warnings || []).join(' ');
@@ -794,7 +835,7 @@ async function activate(context) {
   }
 
   const compileCmd = vscode.commands.registerCommand('mouselens.compileCurrent', async () => {
-    await compileEditor(vscode.window.activeTextEditor);
+    await compileEditor(vscode.window.activeTextEditor, { forceRecompile: true });
   });
 
   const pinBaselineCmd = vscode.commands.registerCommand('mouselens.pinBaseline', async () => {
@@ -950,19 +991,34 @@ async function activate(context) {
   const selDisp = vscode.window.onDidChangeTextEditorSelection(ev => {
     const ed = ev.textEditor;
     pushToScopeWebview(ed);
-    if (ed && isSupportedDoc(ed.document) && resolvePhaseMode() === 'activeLoopOnly') {
-      const ln = ed.selection.active.line + 1;
+    if (!ed || !isSupportedDoc(ed.document)) return;
+    const ln = ed.selection.active.line + 1;
+    let needsRefresh = false;
+    if (resolvePhaseMode() === 'activeLoopOnly') {
       const st = findLoopAtLine(ed.document, ln);
       const nextId = st ? st.id : null;
       if (nextId !== lastActiveLoopId) {
         lastActiveLoopId = nextId;
-        updateDecorations(ed);
+        needsRefresh = true;
       }
     }
+    if ((getConfig().lensDensity || 'smart') !== 'all') {
+      const entry = docCache.get(ed.document.uri.toString());
+      const fns = entry?.pre?.functions || [];
+      const curFn = fns.find(f => ln >= f.fnLines[0] && ln <= f.fnLines[1]);
+      const fnKey = curFn ? `${curFn.name}@${curFn.fnLines[0]}` : null;
+      if (fnKey !== lastActiveFnKey) {
+        lastActiveFnKey = fnKey;
+        needsRefresh = true;
+      }
+    }
+    if (needsRefresh) updateDecorations(ed);
   });
   const actDisp = vscode.window.onDidChangeActiveTextEditor(ed => {
     lastActiveLoopId = null;
+    lastActiveFnKey = null;
     if (ed) { refreshPre(ed.document); updateDecorations(ed); pushToScopeWebview(ed); }
+    else densityStatusItem.hide();
   });
 
   if (vscode.window.activeTextEditor) {
@@ -980,7 +1036,7 @@ async function activate(context) {
   overlayWatcher.onDidDelete(reloadOverlays);
 
   context.subscriptions.push(
-    output, hoverDisp, codeActionDisp, webviewDisp,
+    output, densityStatusItem, hoverDisp, codeActionDisp, webviewDisp,
     compileCmd, pinBaselineCmd, pinGitHeadCmd, clearBaselineCmd, toggleCmd, togglePhaseCmd, importReportCmd,
     editDisp, saveDisp, selDisp, actDisp, overlayWatcher,
     okDeco, warnDeco, preDeco, infoDeco, critDeco, offCritDeco, phaseDeco, phaseWarnDeco

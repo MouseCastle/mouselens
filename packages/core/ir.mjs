@@ -89,7 +89,7 @@ export function isCudaFile(fileName = '') {
 }
 
 export function detectTargetKind(srcText = '', fileName = '') {
-  if (isCudaFile(fileName) || /\b__global__\b/.test(String(srcText || ''))) return 'gpu';
+  if (isCudaFile(fileName) || /\b(?:__global__|__device__)\b/.test(String(srcText || ''))) return 'gpu';
   return 'cpu';
 }
 
