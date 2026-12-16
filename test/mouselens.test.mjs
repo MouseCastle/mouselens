@@ -18,6 +18,10 @@ import {
   hasNvcc,
   isAbortError,
   IR_SCHEMA_VERSION,
+  TARGET_PROFILES,
+  CUDA_SM_SPECS,
+  getCudaSmSpec,
+  computeIdealLanes,
   resolveCompileContext,
   formatFlagsForAdapter,
   expandResponseFiles,
@@ -33,13 +37,14 @@ import {
   findOverlayFile,
   getOverlayEntriesForFile,
   matchOverlayForLine,
+  reanchorOverlayEntries,
   formatOverlayBadge,
   computeFixHints,
   parseNcuCsv,
   parsePerfReport,
   parseMousetrapReport
 } from '../packages/core/index.mjs';
-import { renderHoverSvg, renderHoverSvgDataUri } from '../packages/viz/micro-svg.mjs';
+import { renderHoverSvg, renderHoverSvgDataUri, renderOverlayHoverSvg, renderOverlayHoverSvgDataUri } from '../packages/viz/micro-svg.mjs';
 import { startServer } from '../packages/cli/mouselens.mjs';
 import { buildVsix } from '../scripts/package-vsix.mjs';
 
@@ -523,21 +528,20 @@ describe('mouselens core · compile_commands.json, Clang/GCC parsers, and Baseli
     assert.match(gpuImp.inlineBadge, /spill 24B→0B/);
   });
 
-  it('synthesizes deduplicated POST-line fallback loops when pre-ast misses modern C++ functions (trailing return / lambda)', { skip: !hasMsvc() && !hasClang() && !hasGcc() }, () => {
-    const modernSrc = [
-      'auto sum_auto(const float* __restrict x, int n) -> float {',
-      '  float acc = 0.0f;',
+  it('synthesizes deduplicated POST-line fallback loops when pre-ast misses macro-expanded functions', { skip: !hasMsvc() && !hasClang() && !hasGcc() }, () => {
+    const macroSrc = [
+      '#define DEF_FN(name) void name(const float* __restrict x, float* __restrict y, int n)',
+      'DEF_FN(scale_macro) {',
       '  for (int i = 0; i < n; ++i) {',
-      '    acc += x[i] * 2.0f;',
+      '    y[i] = x[i] * 2.0f;',
       '  }',
-      '  return acc;',
       '}'
     ].join('\n');
 
-    const pre = analyzePre(modernSrc, { fileName: 'modern.cpp' });
-    assert.equal(pre.loops.length, 0, 'pre-ast regex skips trailing-return auto functions');
+    const pre = analyzePre(macroSrc, { fileName: 'macro.cpp' });
+    assert.equal(pre.loops.length, 0, 'pre-ast regex skips macro-defined function headers');
 
-    const post = analyzePost(modernSrc, { fileName: 'modern.cpp' });
+    const post = analyzePost(macroSrc, { fileName: 'macro.cpp' });
     assert.equal(post.loops.length, 1, 'Multi-line remarks inside one loop must deduplicate into 1 synthetic loop (0 duplicates)');
     assert.equal(post.loops[0].syntheticFromRemark, true);
     assert.equal(post.loops[0].source.innerLoopLine, 3);
@@ -1006,5 +1010,155 @@ describe('mouselens Sprint 1 · P0/P1 Production Hardening Regression Suite', ()
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('mouselens Sprint 2 · Dynamic Baselines, Modern C++/GPU, Ghost Markers & Focus Lens', () => {
+  it('P1-3: computes dynamic idealLanes (NEON 4/4, AVX2 f64 4/4, AVX2 f32 8/8, AVX-512 16/16) in IR and Hover SVG', () => {
+    assert.equal(computeIdealLanes(TARGET_PROFILES['cpu-arm-neon'], 4), 4);
+    assert.equal(computeIdealLanes(TARGET_PROFILES['cpu-x86-avx2'], 8), 4);
+    assert.equal(computeIdealLanes(TARGET_PROFILES['cpu-x86-avx2'], 4), 8);
+    assert.equal(computeIdealLanes(TARGET_PROFILES['cpu-x86-avx512'], 4), 16);
+
+    const neonSvg = renderHoverSvg({
+      pre: { shape: 'map', dims: 1, strideElems: 1, strideBytes: 4, elemBytes: 4 },
+      post: { lanes: 4, regBits: 128, cacheUtil: 1, strideElems: 1, stepBytes: 4, bottleneck: { primary: 'mem-bw', arithIntensity: 0.25 } },
+      hardware: TARGET_PROFILES['cpu-arm-neon']
+    });
+    assert.match(neonSvg, /4\/4/);
+    assert.match(neonSvg, /NEON/);
+
+    const f64Svg = renderHoverSvg({
+      pre: { shape: 'map', dims: 1, strideElems: 1, strideBytes: 8, elemBytes: 8 },
+      post: { lanes: 4, regBits: 256, cacheUtil: 1, strideElems: 1, stepBytes: 8, bottleneck: { primary: 'mem-bw', arithIntensity: 0.25 } },
+      hardware: TARGET_PROFILES['cpu-x86-avx2']
+    });
+    assert.match(f64Svg, /4\/4/);
+
+    const avx512Svg = renderHoverSvg({
+      pre: { shape: 'map', dims: 1, strideElems: 1, strideBytes: 4, elemBytes: 4 },
+      post: { lanes: 16, regBits: 512, cacheUtil: 1, strideElems: 1, stepBytes: 4, bottleneck: { primary: 'mem-bw', arithIntensity: 0.25 } },
+      hardware: TARGET_PROFILES['cpu-x86-avx512']
+    });
+    assert.match(avx512Svg, /16\/16/);
+    assert.match(avx512Svg, /AVX-512/);
+  });
+
+  it('P1-3 GPU: supports SM 75/80/86/89/90 specs, FP16/BF16 shared tiles, TensorCore mma/wgmma, and cp.async', () => {
+    assert.equal(getCudaSmSpec('sm_80').maxWarpsPerSm, 64);
+    assert.equal(getCudaSmSpec('sm_90').maxSmemBytes, 233472);
+
+    const fp16Cu = [
+      '__global__ void fp16_tile_kernel(const __half* __restrict__ in, __half* __restrict__ out) {',
+      '  __shared__ __half tile[32][32];',
+      '  int tx = threadIdx.x; int ty = threadIdx.y;',
+      '  tile[ty][tx] = in[ty * 32 + tx];',
+      '  __syncthreads();',
+      '  out[ty * 32 + tx] = tile[tx][ty];',
+      '}'
+    ].join('\n');
+    const pre = analyzePre(fp16Cu, { fileName: 'fp16.cu' });
+    assert.equal(pre.loops.length, 1);
+    assert.equal(pre.loops[0].preCompile.elemBytes, 2);
+    assert.equal(pre.loops[0].preCompile.shape, 'shared-tile');
+    assert.equal(pre.loops[0].preCompile.bankConflictWay, 32);
+
+    const modernPtx = [
+      '.file 1 "tc.cu"',
+      '.visible .entry tc_gemm(.param .u64 p0) {',
+      '  .loc 1 4 1',
+      '  cp.async.cg.shared.global [%r1], [%rd1], 16;',
+      '  ld.global.v4.f32 {%f1, %f2, %f3, %f4}, [%rd2];',
+      '  fma.rn.f16x2 %r2, %r3, %r4, %r5;',
+      '  mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f5,%f6,%f7,%f8}, {%r6,%r7,%r8,%r9}, {%r10,%r11}, {%f5,%f6,%f7,%f8};',
+      '}'
+    ].join('\n');
+    const blocks = parsePtxEntries(modernPtx, 'tc.cu');
+    const blk = blocks.get('tc_gemm');
+    assert.equal(blk.tensorCoreOps, 1);
+    assert.equal(blk.asyncCopyOps, 1);
+    assert.equal(blk.halfFmaOps, 1);
+    assert.equal(blk.vecGlobalLoads, 1);
+  });
+
+  it('P1-4: parses modern C++ functions (template, ClassName::method const noexcept, constexpr, [[nodiscard]], auto -> Ret)', () => {
+    const modernCpp = [
+      'template <typename T>',
+      '[[nodiscard]] constexpr auto TensorOps::scale_add(T* __restrict dst, const T* __restrict src, T a, int n) const noexcept -> void {',
+      '  for (int i = 0; i < n; ++i) dst[i] += src[i] * a;',
+      '}',
+      'auto sum_trail(const double* __restrict x, int n) -> double {',
+      '  double s = 0.0;',
+      '  for (int i = 0; i < n; ++i) s += x[i];',
+      '  return s;',
+      '}'
+    ].join('\n');
+    const pre = analyzePre(modernCpp, { fileName: 'modern_ops.cpp' });
+    assert.equal(pre.loops.length, 2);
+    assert.equal(pre.loops[0].fnName, 'TensorOps::scale_add');
+    assert.equal(pre.loops[1].fnName, 'sum_trail');
+    assert.equal(pre.loops[1].preCompile.elemBytes, 8);
+  });
+
+  it('P2-1 & P2-2: reads Git HEAD baseline and renders Before->After ghost markers in Hover SVG', async () => {
+    const extMod = require(path.join(ROOT, 'packages', 'vscode', 'src', 'extension.js'));
+    const head = await extMod.readGitHeadFileAsync(EXAMPLES_CPP, ROOT);
+    assert.ok(head && head.content.includes('add_contiguous'), 'Expected Git HEAD content for examples/kernels.cpp');
+
+    const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'packages', 'vscode', 'package.json'), 'utf8'));
+    assert.ok(pkg.contributes.commands.some(c => c.command === 'mouselens.pinBaselineFromGitHead'));
+    assert.ok(pkg.contributes.commands.some(c => c.command === 'mouselens.importReport'));
+    assert.equal(pkg.contributes.configuration.properties['mouselens.phaseBadgesMode'].default, 'activeLoopOnly');
+
+    const svgWithGhost = renderHoverSvg({
+      pre: { shape: 'map', dims: 1, strideElems: 1, strideBytes: 4, elemBytes: 4 },
+      basePost: { lanes: 1, cacheUtil: 0.125, strideElems: 8, stepBytes: 32, bottleneck: { primary: 'cache-waste', arithIntensity: 0.05 } },
+      post: { lanes: 8, cacheUtil: 1.0, strideElems: 1, stepBytes: 4, bottleneck: { primary: 'mem-bw', arithIntensity: 0.5 } },
+      hardware: TARGET_PROFILES['cpu-x86-avx2']
+    });
+    assert.match(svgWithGhost, /data-ghost="true"/);
+    assert.match(svgWithGhost, /data-ghost-bridge="true"/);
+  });
+
+  it('P2-3 & P2-4: enforces activeLoopOnly phase lens, re-anchors drifted ±20 overlay lines, and renders Python Runtime Hover SVG', () => {
+    const extMod = require(path.join(ROOT, 'packages', 'vscode', 'src', 'extension.js'));
+    const cudaSrc = fs.readFileSync(EXAMPLES_CUDA, 'utf8');
+    const cudaPre = analyzePre(cudaSrc, { fileName: 'kernels_cuda.cu' });
+
+    // Cursor outside any kernel -> 0 phases in activeLoopOnly
+    assert.equal(extMod.filterPhasesForMode(cudaPre.loops, 1, 'activeLoopOnly').length, 0);
+    // Cursor inside shared_bank_conflict (lines 41-49) -> ONLY that kernel's phases
+    const activePhases = extMod.filterPhasesForMode(cudaPre.loops, 46, 'activeLoopOnly');
+    assert.ok(activePhases.length >= 4);
+    assert.ok(activePhases.every(p => p.line >= 41 && p.line <= 49));
+    // warningsOnly -> only warn: true phases across all kernels
+    const warnOnly = extMod.filterPhasesForMode(cudaPre.loops, 1, 'warningsOnly');
+    assert.ok(warnOnly.length >= 2 && warnOnly.every(p => p.warn === true));
+    assert.equal(extMod.filterPhasesForMode(cudaPre.loops, 46, 'off').length, 0);
+
+    // P2-4 ±20 line drift re-anchoring
+    const driftedDoc = [
+      '# added header 1', '# added header 2', '# added header 3', '# added header 4', '# added header 5',
+      '# added header 6', '# added header 7',
+      'def train_step(x):',
+      '    y = model(x)',
+      '    loss = y.sum().item()',
+      '    return loss'
+    ].join('\n');
+    const reanchored = reanchorOverlayEntries(
+      [{ file: 'train.py', line: 3, pctTime: 61.2, critical: true, tag: 'GPU 61% · Dynamo graph break', detail: 'Avoid .item() sync', code: 'loss = y.sum().item()' }],
+      driftedDoc
+    );
+    assert.equal(reanchored[0].line, 10, 'Expected line 3 to re-anchor to drifted line 10');
+    assert.equal(reanchored[0].driftedBy, 7);
+
+    // P2-4 Python Runtime Hover SVG
+    const pySvg = renderOverlayHoverSvg({ entry: reanchored[0], source: 'mousetrap', dark: true });
+    assert.match(pySvg, /^<svg\b/);
+    assert.match(pySvg, /CRIT/);
+    assert.match(pySvg, /61\.2%/);
+    assert.match(pySvg, /Fix: Avoid \.item\(\) sync/);
+    const pyUri = renderOverlayHoverSvgDataUri({ entry: reanchored[0], source: 'mousetrap' });
+    assert.ok(pyUri.startsWith('data:image/svg+xml;base64,'));
   });
 });

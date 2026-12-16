@@ -8,7 +8,61 @@
  */
 const fs = require('node:fs');
 const path = require('node:path');
+const { spawn } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
+
+function runGitAsync(args, cwd) {
+  return new Promise(resolve => {
+    const child = spawn('git', args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', d => { stdout += d; });
+    child.stderr.on('data', d => { stderr += d; });
+    child.on('error', err => resolve({ status: null, stdout, stderr, error: err }));
+    child.on('close', code => resolve({ status: code, stdout, stderr, error: null }));
+  });
+}
+
+async function readGitHeadFileAsync(filePath, cwdHint = null) {
+  if (!filePath) return null;
+  const cwd = cwdHint || path.dirname(path.resolve(filePath));
+  const rootRes = await runGitAsync(['rev-parse', '--show-toplevel'], cwd);
+  if (rootRes.error || rootRes.status !== 0) return null;
+  const gitRoot = rootRes.stdout.trim();
+  if (!gitRoot) return null;
+  const rel = path.relative(gitRoot, path.resolve(filePath)).replace(/\\/g, '/');
+  if (!rel || rel.startsWith('..')) return null;
+  const showRes = await runGitAsync(['show', `HEAD:${rel}`], gitRoot);
+  if (showRes.error || showRes.status !== 0) return null;
+  return { gitRoot, relPath: rel, content: showRes.stdout };
+}
+
+/**
+ * Filters line-level role phases according to `mouselens.phaseBadgesMode`:
+ *   - 'activeLoopOnly' (default): expands phases ONLY for the loop/kernel containing `cursorLine`.
+ *   - 'all': expands phases for all loops/kernels.
+ *   - 'warningsOnly': expands only bottleneck-warning phase lines (`ph.warn === true`).
+ *   - 'off': returns [].
+ */
+function filterPhasesForMode(loops, cursorLine = 0, mode = 'activeLoopOnly') {
+  if (!Array.isArray(loops) || mode === 'off') return [];
+  const out = [];
+  for (const loop of loops) {
+    const phases = Array.isArray(loop.phases) ? loop.phases : [];
+    if (phases.length === 0) continue;
+    if (mode === 'activeLoopOnly') {
+      const [s, e] = loop.source?.loopLines || [0, 0];
+      if (cursorLine >= s && cursorLine <= e) out.push(...phases);
+    } else if (mode === 'warningsOnly') {
+      out.push(...phases.filter(p => p.warn));
+    } else if (mode === 'all') {
+      out.push(...phases);
+    }
+  }
+  return out;
+}
 
 function resolveRuntimePaths(baseDir = __dirname) {
   const packagedCore = path.resolve(baseDir, '../runtime/core/index.mjs');
@@ -72,23 +126,28 @@ function resolveLoopStateFor(entry, loop, { activeProfile = 'precise', cudaArch 
       : compiled.postCompile[activeProfile];
   }
   let delta = null;
+  let basePost = null;
   if (core && entry.baselineIr && post && !dirty) {
     const baseLoop = core.findMatchingBaselineLoop(entry.baselineIr, loop);
-    const basePost = baseLoop && baseLoop.postCompile
+    basePost = baseLoop && baseLoop.postCompile
       ? (targetKind === 'gpu'
         ? baseLoop.postCompile[Object.keys(baseLoop.postCompile)[0]]
         : baseLoop.postCompile[activeProfile])
       : null;
     if (basePost) delta = core.computePostDelta(basePost, post, targetKind);
   }
+  const hardware = (entry.compiledIr && entry.compiledIr.hardware) || (entry.pre && entry.pre.hardware) || null;
   return {
     id: loop.id,
     targetKind,
     loop,
     pre: loop.preCompile,
     post,
+    basePost,
+    hardware,
     delta,
     hasBaseline: Boolean(entry.baselineIr),
+    baselineSource: entry.baselineSource || (entry.baselineIr ? 'manual' : null),
     dirty,
     gpuArch: (entry.compiledIr && entry.compiledIr.targetKind === 'gpu' && entry.compiledIr.profiles[0]) || cudaArch
   };
@@ -113,14 +172,32 @@ async function activate(context) {
       nvccPath: String(cfg.get('nvccPath', '') || '').trim(),
       compileCommandsPath: String(cfg.get('compileCommandsPath', '') || '').trim(),
       autoCompileOnSave: Boolean(cfg.get('autoCompileOnSave', false)),
-      showPhaseBadges: Boolean(cfg.get('showPhaseBadges', true))
+      showPhaseBadges: Boolean(cfg.get('showPhaseBadges', true)),
+      phaseBadgesMode: String(cfg.get('phaseBadgesMode', 'activeLoopOnly') || 'activeLoopOnly')
     };
   }
 
+  function resolvePhaseMode() {
+    if (phaseModeOverride !== null) return phaseModeOverride;
+    const cfg = getConfig();
+    if (!cfg.showPhaseBadges) return 'off';
+    return cfg.phaseBadgesMode || 'activeLoopOnly';
+  }
+
   let activeProfile = getConfig().defaultCpuProfile;
-  let showPhaseBadgesOverride = null;
-  // Per-document state: { pre, compiledIr, baselineIr }
+  let phaseModeOverride = null;
+  let lastActiveLoopId = null;
+  // Per-document state: { pre, compiledIr, baselineIr, baselineSource }
   const docCache = new Map();
+  const BASELINE_STATE_KEY = 'mouselens.baselines.v1';
+  const persistedBaselines = context.workspaceState.get(BASELINE_STATE_KEY, {});
+
+  function saveBaselineToState(docKey, baselineIr, baselineSource) {
+    const next = { ...context.workspaceState.get(BASELINE_STATE_KEY, {}) };
+    if (baselineIr) next[docKey] = { baselineIr, baselineSource: baselineSource || 'manual' };
+    else delete next[docKey];
+    context.workspaceState.update(BASELINE_STATE_KEY, next);
+  }
   let scopeWebview = null;
 
   const okDeco = vscode.window.createTextEditorDecorationType({
@@ -178,9 +255,15 @@ async function activate(context) {
   function refreshPre(doc) {
     if (!isSupportedDoc(doc)) return null;
     const key = doc.uri.toString();
-    const prev = docCache.get(key) || { pre: null, compiledIr: null, baselineIr: null };
+    const persisted = persistedBaselines[key] || null;
+    const prev = docCache.get(key) || {
+      pre: null,
+      compiledIr: null,
+      baselineIr: persisted ? persisted.baselineIr : null,
+      baselineSource: persisted ? persisted.baselineSource : null
+    };
     const pre = core.analyzePre(doc.getText(), { fileName: path.basename(doc.fileName || 'file.cpp') });
-    const next = { pre, compiledIr: prev.compiledIr, baselineIr: prev.baselineIr };
+    const next = { pre, compiledIr: prev.compiledIr, baselineIr: prev.baselineIr, baselineSource: prev.baselineSource };
     docCache.set(key, next);
     return next;
   }
@@ -210,7 +293,7 @@ async function activate(context) {
 
     if (isPythonDoc(editor.document)) {
       if (overlay) {
-        const entries = core.getOverlayEntriesForFile(overlay, editor.document.fileName, wsRoot);
+        const entries = core.getOverlayEntriesForFile(overlay, editor.document.fileName, wsRoot, editor.document.getText());
         for (const e of entries) {
           const lnIdx = Math.max(0, Math.min(e.line - 1, editor.document.lineCount - 1));
           const lineLen = editor.document.lineAt(lnIdx).text.length;
@@ -235,15 +318,16 @@ async function activate(context) {
     const entry = docCache.get(editor.document.uri.toString()) || refreshPre(editor.document);
     if (!entry || !entry.pre) return;
 
+    const docText = editor.document.getText();
     const decoratedLines = new Set();
-    const loopsToRender = getEffectiveLoops(entry, editor.document.getText());
+    const loopsToRender = getEffectiveLoops(entry, docText);
     for (const loop of loopsToRender) {
       const st = resolveLoopState(entry, loop);
       const lnIdx = Math.max(0, Math.min(loop.source.innerLoopLine - 1, editor.document.lineCount - 1));
       decoratedLines.add(lnIdx + 1);
       const lineLen = editor.document.lineAt(lnIdx).text.length;
       const range = new vscode.Range(lnIdx, lineLen, lnIdx, lineLen);
-      const ov = overlay ? core.matchOverlayForLine(overlay, editor.document.fileName, lnIdx + 1, wsRoot) : null;
+      const ov = overlay ? core.matchOverlayForLine(overlay, editor.document.fileName, lnIdx + 1, wsRoot, docText) : null;
 
       if (ov && !ov.critical) {
         offCritRanges.push({ range, renderOptions: { after: { contentText: core.formatOverlayBadge(ov) } } });
@@ -259,14 +343,16 @@ async function activate(context) {
         (isReg ? warnRanges : okRanges).push({ range, renderOptions: { after: { contentText: `${ovPrefix}${st.delta.inlineBadge}` } } });
       } else if (st.targetKind === 'gpu') {
         const bn = st.post.bottleneck ? st.post.bottleneck.primary : 'mem-bw';
-        const pinTag = st.hasBaseline ? ' · 📌' : '';
+        const pinTag = st.hasBaseline ? (st.baselineSource === 'git-head' ? ' · 📌HEAD' : ' · 📌') : '';
+        const tcTag = st.post.usesTensorCore ? ' · TC' : '';
         const ovPrefix = ov ? `${core.formatOverlayBadge(ov)} · ` : '';
-        const txt = `${ovPrefix}${isBadBottleneck(bn) ? '⚠' : '⚡'} ${st.post.activeLanes}/32w · ${st.post.registers}r · [${bn}]${pinTag}`;
+        const txt = `${ovPrefix}${isBadBottleneck(bn) ? '⚠' : '⚡'} ${st.post.activeLanes}/32w · ${st.post.registers}r${tcTag} · [${bn}]${pinTag}`;
         (ov ? critRanges : (isBadBottleneck(bn) ? warnRanges : okRanges)).push({ range, renderOptions: { after: { contentText: txt } } });
       } else {
         const bn = st.post.bottleneck ? st.post.bottleneck.primary : '';
-        const bad = st.post.lanes < 8 || isBadBottleneck(bn);
-        const pinTag = st.hasBaseline ? ' · 📌' : '';
+        const idealLanes = core.computeIdealLanes(st.hardware, st.pre.elemBytes || 4);
+        const bad = st.post.lanes < idealLanes || isBadBottleneck(bn);
+        const pinTag = st.hasBaseline ? (st.baselineSource === 'git-head' ? ' · 📌HEAD' : ' · 📌') : '';
         const ovPrefix = ov ? `${core.formatOverlayBadge(ov)} · ` : '';
         const txt = bad
           ? `${ovPrefix}⚠ ${st.post.lanes}× · ${st.post.stepBytes}B · ${st.post.vecCode}${st.post.vecReason ? ':' + st.post.vecReason : ''} · [${bn}]${pinTag}`
@@ -275,8 +361,8 @@ async function activate(context) {
       }
     }
 
-      if (overlay) {
-      const extra = core.getOverlayEntriesForFile(overlay, editor.document.fileName, wsRoot);
+    if (overlay) {
+      const extra = core.getOverlayEntriesForFile(overlay, editor.document.fileName, wsRoot, docText);
       for (const e of extra) {
         if (decoratedLines.has(e.line)) continue;
         const lnIdx = Math.max(0, Math.min(e.line - 1, editor.document.lineCount - 1));
@@ -290,23 +376,20 @@ async function activate(context) {
       }
     }
 
-    const showPhases = showPhaseBadgesOverride !== null ? showPhaseBadgesOverride : getConfig().showPhaseBadges;
-    if (showPhases) {
-      for (const loop of loopsToRender) {
-        const phases = Array.isArray(loop.phases) ? loop.phases : [];
-        for (const ph of phases) {
-          if (decoratedLines.has(ph.line)) continue;
-          const lnIdx = Math.max(0, Math.min(ph.line - 1, editor.document.lineCount - 1));
-          decoratedLines.add(lnIdx + 1);
-          const lineLen = editor.document.lineAt(lnIdx).text.length;
-          const range = new vscode.Range(lnIdx, lineLen, lnIdx, lineLen);
-          const text = `[${ph.role}] ${ph.label.replace(new RegExp(`^${ph.role}\\s*·\\s*`), '')}`;
-          (ph.warn ? phaseWarnRanges : phaseRanges).push({
-            range,
-            renderOptions: { after: { contentText: text } }
-          });
-        }
-      }
+    const phaseMode = resolvePhaseMode();
+    const cursorLine = editor.selection ? (editor.selection.active.line + 1) : 0;
+    const activePhases = filterPhasesForMode(loopsToRender, cursorLine, phaseMode);
+    for (const ph of activePhases) {
+      if (decoratedLines.has(ph.line)) continue;
+      const lnIdx = Math.max(0, Math.min(ph.line - 1, editor.document.lineCount - 1));
+      decoratedLines.add(lnIdx + 1);
+      const lineLen = editor.document.lineAt(lnIdx).text.length;
+      const range = new vscode.Range(lnIdx, lineLen, lnIdx, lineLen);
+      const text = `[${ph.role}] ${ph.label.replace(new RegExp(`^${ph.role}\\s*·\\s*`), '')}`;
+      (ph.warn ? phaseWarnRanges : phaseRanges).push({
+        range,
+        renderOptions: { after: { contentText: text } }
+      });
     }
 
     editor.setDecorations(okDeco, okRanges);
@@ -325,17 +408,52 @@ async function activate(context) {
     scopeWebview.postMessage({ type: 'state', profile: activeProfile, cursorLine: ln, state: st });
   }
 
-  // 1. Hover Provider (Zero-JS Animated SVG Data URI + Clickable Compile Link)
+  // 1. Hover Provider (C/C++/CUDA + Python Runtime Overlay Hover SVG)
   const hoverDisp = vscode.languages.registerHoverProvider(
-    [{ language: 'c' }, { language: 'cpp' }, { language: 'cuda-cpp' }, { pattern: '**/*.{cu,cuh}' }],
+    [{ language: 'c' }, { language: 'cpp' }, { language: 'cuda-cpp' }, { language: 'python' }, { pattern: '**/*.{cu,cuh,py}' }],
     {
       provideHover(doc, pos) {
-        const st = findLoopAtLine(doc, pos.line + 1);
-        if (!st) return null;
         const isDark = vscode.window.activeColorTheme.kind === vscode.ColorThemeKind.Dark;
+        const line1 = pos.line + 1;
+        const ovCtx = getOverlayForDoc(doc);
+        const ovEntry = ovCtx && ovCtx.overlay
+          ? core.matchOverlayForLine(ovCtx.overlay, doc.fileName, line1, ovCtx.root, doc.getText())
+          : null;
+
+        if (isPythonDoc(doc)) {
+          if (!ovEntry) return null;
+          const uri = svgViz.renderOverlayHoverSvgDataUri({
+            entry: ovEntry,
+            source: ovCtx.overlay.source || 'overlay',
+            dark: isDark
+          });
+          const md = new vscode.MarkdownString();
+          md.isTrusted = true;
+          md.supportHtml = true;
+          md.appendMarkdown(`**mouselens** · \`${core.formatOverlayBadge(ovEntry)}\`  \n![mouselens runtime](${uri})`);
+          return new vscode.Hover(md);
+        }
+
+        const st = findLoopAtLine(doc, line1);
+        if (!st) {
+          if (!ovEntry) return null;
+          const uri = svgViz.renderOverlayHoverSvgDataUri({
+            entry: ovEntry,
+            source: ovCtx.overlay.source || 'overlay',
+            dark: isDark
+          });
+          const md = new vscode.MarkdownString();
+          md.isTrusted = true;
+          md.supportHtml = true;
+          md.appendMarkdown(`**mouselens** · \`${core.formatOverlayBadge(ovEntry)}\`  \n![mouselens runtime](${uri})`);
+          return new vscode.Hover(md);
+        }
+
         const uri = svgViz.renderHoverSvgDataUri({
           pre: st.pre,
           post: st.post,
+          basePost: st.basePost,
+          hardware: st.hardware,
           dirty: st.dirty,
           dark: isDark,
           targetKind: st.targetKind
@@ -356,7 +474,9 @@ async function activate(context) {
           postChip = `\`POST: ${st.post.lanes}× (${st.post.regBits}b) · ${st.post.vecCode}${st.post.vecReason ? ':' + st.post.vecReason : ''} · [${bn}]\` · [/${activeProfile === 'fast' ? 'fp:precise' : 'fp:fast'}](command:mouselens.toggleProfile)`;
         }
 
-        const deltaChip = st.delta ? `  \n\`${st.delta.inlineBadge}\` · [Clear Baseline](command:mouselens.clearBaseline)` : (st.post && !st.dirty ? ` · [📌 Pin Baseline](command:mouselens.pinBaseline)` : '');
+        const deltaChip = st.delta
+          ? `  \n\`${st.delta.inlineBadge}\`${st.baselineSource === 'git-head' ? ' *(vs Git HEAD)*' : ''} · [Clear Baseline](command:mouselens.clearBaseline)`
+          : (st.post && !st.dirty ? ` · [📌 Pin](command:mouselens.pinBaseline) · [Git HEAD](command:mouselens.pinBaselineFromGitHead)` : '');
         const fixes = core.computeFixHints({ pre: st.pre, post: st.post, targetKind: st.targetKind });
         const fixLine = fixes.length > 0 ? `  \n**Fix:** \`${fixes[0].short}\`` : '';
         md.appendMarkdown(`**mouselens** · ${preChip}  \n${postChip}${deltaChip}${fixLine}\n\n![mouselens scope](${uri})`);
@@ -649,18 +769,65 @@ async function activate(context) {
     }
     if (!entry || !entry.compiledIr) return;
     entry.baselineIr = entry.compiledIr;
+    entry.baselineSource = 'manual';
     docCache.set(key, entry);
+    saveBaselineToState(key, entry.baselineIr, 'manual');
     updateDecorations(ed);
     pushToScopeWebview(ed);
     vscode.window.setStatusBarMessage(`mouselens: 📌 pinned baseline (${entry.compiledIr.loops.length} loops)`, 3000);
   });
 
+  const pinGitHeadCmd = vscode.commands.registerCommand('mouselens.pinBaselineFromGitHead', async () => {
+    const ed = vscode.window.activeTextEditor;
+    if (!ed || !isSupportedDoc(ed.document)) return;
+    const sourcePath = ed.document.fileName || '';
+    const wsFolder = vscode.workspace.getWorkspaceFolder(ed.document.uri);
+    const workspaceRoot = wsFolder ? wsFolder.uri.fsPath : null;
+    const cfg = getConfig();
+    const spinner = vscode.window.setStatusBarMessage('$(sync~spin) mouselens: compiling Git HEAD baseline...');
+    try {
+      const head = await readGitHeadFileAsync(sourcePath, workspaceRoot);
+      if (!head) {
+        vscode.window.showWarningMessage('mouselens: could not load Git HEAD version of this file.');
+        return;
+      }
+      const headIr = await core.analyzePostAsync(head.content, {
+        fileName: path.basename(sourcePath),
+        sourcePath,
+        workspaceRoot,
+        compileCommandsPath: cfg.compileCommandsPath,
+        compiler: cfg.compiler,
+        cudaArch: cfg.cudaArch,
+        msvcPath: cfg.msvcPath,
+        clangPath: cfg.clangPath,
+        gccPath: cfg.gccPath,
+        nvccPath: cfg.nvccPath
+      });
+      const key = ed.document.uri.toString();
+      const prev = docCache.get(key) || refreshPre(ed.document);
+      prev.baselineIr = headIr;
+      prev.baselineSource = 'git-head';
+      docCache.set(key, prev);
+      saveBaselineToState(key, headIr, 'git-head');
+      if (!prev.compiledIr) await compileEditor(ed);
+      else { updateDecorations(ed); pushToScopeWebview(ed); }
+      vscode.window.setStatusBarMessage(`mouselens: 📌 pinned Git HEAD baseline (${headIr.loops.length} loops)`, 3500);
+    } catch (err) {
+      vscode.window.showErrorMessage(`mouselens Git HEAD baseline error: ${String(err.message || err).slice(0, 200)}`);
+    } finally {
+      spinner.dispose();
+    }
+  });
+
   const clearBaselineCmd = vscode.commands.registerCommand('mouselens.clearBaseline', () => {
     const ed = vscode.window.activeTextEditor;
     if (!ed) return;
-    const entry = docCache.get(ed.document.uri.toString());
+    const key = ed.document.uri.toString();
+    const entry = docCache.get(key);
     if (entry) {
       entry.baselineIr = null;
+      entry.baselineSource = null;
+      saveBaselineToState(key, null, null);
       updateDecorations(ed);
       pushToScopeWebview(ed);
     }
@@ -675,14 +842,55 @@ async function activate(context) {
   });
 
   const togglePhaseCmd = vscode.commands.registerCommand('mouselens.togglePhaseBadges', () => {
-    const cur = showPhaseBadgesOverride !== null ? showPhaseBadgesOverride : getConfig().showPhaseBadges;
-    showPhaseBadgesOverride = !cur;
+    const order = ['activeLoopOnly', 'all', 'warningsOnly', 'off'];
+    const cur = resolvePhaseMode();
+    phaseModeOverride = order[(order.indexOf(cur) + 1) % order.length];
     const ed = vscode.window.activeTextEditor;
     if (ed) updateDecorations(ed);
-    vscode.window.setStatusBarMessage(`mouselens phase badges: ${showPhaseBadgesOverride ? 'ON' : 'OFF'}`, 2500);
+    vscode.window.setStatusBarMessage(`mouselens phase badges: ${phaseModeOverride}`, 2500);
   });
 
-  // Live 0ms PRE updates on edit, optional auto-compile on save, & cursor tracking
+  const importReportCmd = vscode.commands.registerCommand('mouselens.importReport', async () => {
+    const picked = await vscode.window.showOpenDialog({
+      canSelectMany: false,
+      openLabel: 'Import into .mouselens/overlay.json',
+      filters: { 'Profiler Reports': ['csv', 'txt', 'json'], 'All Files': ['*'] }
+    });
+    if (!picked || picked.length === 0) return;
+    const reportPath = picked[0].fsPath;
+    const ed = vscode.window.activeTextEditor;
+    const ws = (ed && vscode.workspace.getWorkspaceFolder(ed.document.uri)) || (vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders[0]);
+    if (!ws) {
+      vscode.window.showWarningMessage('mouselens: open a workspace folder before importing profiler reports.');
+      return;
+    }
+    try {
+      const content = fs.readFileSync(reportPath, 'utf8');
+      const ext = path.extname(reportPath).toLowerCase();
+      let overlay;
+      if (ext === '.csv') {
+        const kernelLocations = {};
+        if (ed && isSupportedDoc(ed.document)) {
+          const pre = core.analyzePre(ed.document.getText(), { fileName: path.basename(ed.document.fileName) });
+          for (const l of pre.loops) kernelLocations[l.fnName] = { file: ed.document.fileName, line: l.source.innerLoopLine };
+        }
+        overlay = core.parseNcuCsv(content, { kernelLocations, defaultFile: ed ? ed.document.fileName : '' });
+      } else if (ext === '.json') {
+        overlay = core.parseMousetrapReport(content, { defaultFile: ed ? ed.document.fileName : '' });
+      } else {
+        overlay = core.parsePerfReport(content);
+      }
+      const outPath = path.join(ws.uri.fsPath, '.mouselens', 'overlay.json');
+      core.writeOverlayJson(outPath, overlay);
+      overlayCache.clear();
+      if (ed) updateDecorations(ed);
+      vscode.window.setStatusBarMessage(`mouselens: imported ${overlay.entries.length} entries (${overlay.source}) -> .mouselens/overlay.json`, 3500);
+    } catch (err) {
+      vscode.window.showErrorMessage(`mouselens import error: ${String(err.message || err).slice(0, 200)}`);
+    }
+  });
+
+  // Live 0ms PRE updates on edit, optional auto-compile on save, & cursor-focus lens tracking
   const editDisp = vscode.workspace.onDidChangeTextDocument(ev => {
     refreshPre(ev.document);
     const ed = vscode.window.activeTextEditor;
@@ -693,8 +901,21 @@ async function activate(context) {
     const ed = vscode.window.activeTextEditor;
     if (ed && ed.document === doc) await compileEditor(ed);
   });
-  const selDisp = vscode.window.onDidChangeTextEditorSelection(ev => pushToScopeWebview(ev.textEditor));
+  const selDisp = vscode.window.onDidChangeTextEditorSelection(ev => {
+    const ed = ev.textEditor;
+    pushToScopeWebview(ed);
+    if (ed && isSupportedDoc(ed.document) && resolvePhaseMode() === 'activeLoopOnly') {
+      const ln = ed.selection.active.line + 1;
+      const st = findLoopAtLine(ed.document, ln);
+      const nextId = st ? st.id : null;
+      if (nextId !== lastActiveLoopId) {
+        lastActiveLoopId = nextId;
+        updateDecorations(ed);
+      }
+    }
+  });
   const actDisp = vscode.window.onDidChangeActiveTextEditor(ed => {
+    lastActiveLoopId = null;
     if (ed) { refreshPre(ed.document); updateDecorations(ed); pushToScopeWebview(ed); }
   });
 
@@ -713,7 +934,8 @@ async function activate(context) {
   overlayWatcher.onDidDelete(reloadOverlays);
 
   context.subscriptions.push(
-    output, hoverDisp, codeActionDisp, webviewDisp, compileCmd, pinBaselineCmd, clearBaselineCmd, toggleCmd, togglePhaseCmd,
+    output, hoverDisp, codeActionDisp, webviewDisp,
+    compileCmd, pinBaselineCmd, pinGitHeadCmd, clearBaselineCmd, toggleCmd, togglePhaseCmd, importReportCmd,
     editDisp, saveDisp, selDisp, actDisp, overlayWatcher,
     okDeco, warnDeco, preDeco, critDeco, offCritDeco, phaseDeco, phaseWarnDeco
   );
@@ -721,4 +943,12 @@ async function activate(context) {
 
 function deactivate() {}
 
-module.exports = { activate, deactivate, resolveRuntimePaths, getEffectiveLoops, resolveLoopStateFor };
+module.exports = {
+  activate,
+  deactivate,
+  resolveRuntimePaths,
+  getEffectiveLoops,
+  resolveLoopStateFor,
+  filterPhasesForMode,
+  readGitHeadFileAsync
+};
