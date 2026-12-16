@@ -31,13 +31,20 @@ export function matchesTargetFile(candidatePath, targetFile) {
 }
 
 /**
- * Parses DWARF v4 (`.file 1 "foo.cpp"`) and DWARF v5 (`.file 1 "/dir" "foo.cpp"`) tables.
+ * Parses DWARF v4 (`.file 1 "foo.cpp"`), DWARF v5 (`.file 1 "/dir" "foo.cpp"`),
+ * and Windows Clang CodeView (`.cv_file 1 "C:\\dir\\foo.cpp" ...`) file tables.
  */
 export function parseDwarfFileTable(asmText) {
   const table = new Map();
   for (const raw of String(asmText || '').split(/\r?\n/)) {
     const t = raw.trim();
-    if (!t.startsWith('.file')) continue;
+    if (!t.startsWith('.file') && !t.startsWith('.cv_file')) continue;
+    // Windows Clang CodeView: .cv_file <id> "<path>" ["checksum" <kind>]
+    const cv = t.match(/^\.cv_file\s+(\d+)\s+"([^"]+)"/);
+    if (cv) {
+      table.set(parseInt(cv[1], 10), cv[2].replace(/\\\\/g, '\\'));
+      continue;
+    }
     // DWARF v5: .file <id> "<dir>" "<file>" [md5 ...]
     const v5 = t.match(/^\.file\s+(\d+)\s+"([^"]*)"\s+"([^"]+)"/);
     if (v5) {
@@ -90,6 +97,13 @@ export function parseDwarfAsm(asmText, targetFile = null) {
       continue;
     }
 
+    // DWARF `.loc <fileId> <line> [col]` OR Windows Clang CodeView `.cv_loc <funcId> <fileId> <line> [col]`
+    const cvLocM = t.match(/^\.cv_loc\s+\d+\s+(\d+)\s+(\d+)(?:\s+\d+)?/);
+    if (cvLocM) {
+      curFileId = parseInt(cvLocM[1], 10);
+      curLine = parseInt(cvLocM[2], 10);
+      continue;
+    }
     const locM = t.match(/^\.loc\s+(\d+)\s+(\d+)(?:\s+\d+)?/);
     if (locM) {
       curFileId = parseInt(locM[1], 10);

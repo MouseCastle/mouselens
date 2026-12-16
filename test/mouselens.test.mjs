@@ -1180,5 +1180,24 @@ describe('mouselens Sprint 2 · Dynamic Baselines, Modern C++/GPU, Ghost Markers
     const extSrc = fs.readFileSync(path.join(ROOT, 'packages', 'vscode', 'src', 'extension.js'), 'utf8');
     assert.match(extSrc, /baselineSource:\s*prev\.baselineSource\s*\|\|\s*null/);
     assert.match(extSrc, /__shared__.*__half.*__nv_bfloat16.*nv_bfloat16/);
+
+    // Windows Clang CodeView (.cv_file at end of .s + .cv_loc <funcId> <fileId> <line> <col>)
+    const cvAsm = [
+      'step_soa:',
+      '\t.cv_loc 0 1 30 5',
+      '\tvmovups (%rcx,%rax,4), %ymm0',
+      '\tvfmadd213ps (%rdx,%rax,4), %ymm1, %ymm0',
+      '\tvmovups %ymm0, (%r8,%rax,4)',
+      '\t.section .debug$S,"dr"',
+      '\t.cv_file 1 "C:\\\\Temp\\\\mouselens-ci\\\\kernels_complex.cpp" "deadbeef" 1'
+    ].join('\n');
+    const cvParsed = parseDwarfAsm(cvAsm, ['kernels_complex.cpp', 'C:\\Temp\\mouselens-ci\\kernels_complex.cpp']);
+    const cvRes = matchClangLoopPost(
+      { source: { loopLines: [29, 32], innerLoopLine: 29 }, preCompile: { elemBytes: 4, strideElems: 1, layoutOrder: 'row', shape: 'map' } },
+      { compiler: 'clang++ -O2 (precise)', vecByLine: new Map([[29, { code: 'VEC', reason: null, lanes: 8, interleave: 1 }]]), parsedAsm: cvParsed }
+    );
+    assert.equal(cvRes.asmLines.length, 3);
+    assert.equal(cvRes.asmLines[0].srcLine, 30);
+    assert.ok(cvRes.bottleneck.arithIntensity > 0);
   });
 });

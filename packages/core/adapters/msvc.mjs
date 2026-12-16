@@ -258,9 +258,31 @@ function parseProcLoopsByLine(procText) {
     const fpOps = loopBody.filter(l => /^\bv?(?:add|mul|sub|div|fmadd\d*)(?:ps|ss|pd|sd)\b/i.test(l)).length;
     const totalFlops = vecFlops + scalarFlops;
 
-    const elemsPerIter = addIter ? parseInt(addIter.match(/,\s*(\d+)/)[1], 10) : Math.max(1, fpOps * lanes);
-    const bytesPerIter = leaStep ? parseInt(leaStep.match(/\+(\d+)\]/)[1], 10) : elemsPerIter * 4;
-    const stepBytes = elemsPerIter > 0 ? Math.round(bytesPerIter / elemsPerIter) : 4;
+    // Detect pointer-bump `add rX, N` where rX is used directly as a memory base `[rX...]` (no index scaling)
+    let ptrAddBytes = null;
+    for (const ln of loopBody) {
+      const am = ln.match(/^add\s+(r\w+),\s*(\d+)/i);
+      if (!am) continue;
+      const reg = am[1].toLowerCase();
+      const imm = parseInt(am[2], 10);
+      const usedAsBase = loopBody.some(mLn => new RegExp(`PTR\\s*\\[${reg}(?:[+-]\\d+)?\\]`, 'i').test(mLn));
+      if (usedAsBase) { ptrAddBytes = imm; break; }
+    }
+
+    const rawAddImm = addIter ? parseInt(addIter.match(/,\s*(\d+)/)[1], 10) : 0;
+    const isAddOnlyPtrBump = Boolean(ptrAddBytes !== null && addIter && rawAddImm === ptrAddBytes);
+    const elemsPerIter = (!isAddOnlyPtrBump && addIter)
+      ? rawAddImm
+      : Math.max(1, fpOps * lanes);
+
+    let observedStepBytes = null;
+    if (leaStep) {
+      const bytesPerIter = parseInt(leaStep.match(/\+(\d+)\]/)[1], 10);
+      observedStepBytes = elemsPerIter > 0 ? Math.round(bytesPerIter / elemsPerIter) : null;
+    } else if (ptrAddBytes !== null) {
+      observedStepBytes = Math.round(ptrAddBytes / Math.max(1, fpOps * lanes));
+    }
+    const stepBytes = observedStepBytes || 4;
     const unroll = Math.max(1, Math.round(elemsPerIter / lanes));
 
     const epilogueLines = lines
@@ -276,6 +298,7 @@ function parseProcLoopsByLine(procText) {
       unroll,
       elemsPerIter,
       stepBytes,
+      observedStepBytes,
       totalFlops,
       memTouchOps,
       gatherScatterOps,
@@ -461,7 +484,9 @@ export function matchLoopPost(loopEntry, buildResult) {
     };
   }
 
-  const preservePreStride = loopEntry.preCompile.symbolicStride || loopEntry.preCompile.layoutOrder === 'aos';
+  const preservePreStride = loopEntry.preCompile.symbolicStride
+    || loopEntry.preCompile.layoutOrder === 'aos'
+    || (loopEntry.preCompile.strideElems > 1 && (!best.observedStepBytes || best.observedStepBytes <= elemBytes));
   const strideElems = preservePreStride
     ? loopEntry.preCompile.strideElems
     : Math.max(1, Math.round(best.stepBytes / elemBytes));
