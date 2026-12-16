@@ -4,6 +4,18 @@ All notable changes to `mouselens` are documented here.
 Package versions (`package.json` & `packages/vscode/package.json`) follow Lockstep SemVer (`0.MINOR.PATCH` pre-1.0).
 `IR_SCHEMA_VERSION` (`packages/core/ir.mjs`) is bumped independently only when the IR schema contract changes.
 
+## [0.4.2] - 2026-12-16
+- **Compiler Locale Pinning & Localized MSVC Resilience (`proc.mjs`, `msvc.mjs`)**:
+  - Pinned default `LC_ALL=C`, `LANG=C`, `LANGUAGE=C`, `VSLANG=1033` in `runProcessSync` and `runProcessAsync` (and routed sync `compileWithMsvc` through `runProcessSync`).
+  - Exported `parseMsvcVecReport` with localized severity matching so non-English Visual Studio installs (e.g., Korean `정보 C5002:`) parse `C5001`/`C5002` cleanly.
+- **GCC `double` Lanes, CUDA 12/13 PTX & Compile `schemaHealth` (`gcc.mjs`, `cuda.mjs`, `index.mjs`)**:
+  - Preserved raw `vecBytes` in `parseGccOptInfo` and derived `lanes` from `vecBytes / elemBytes` in `matchGccLoopPost` (fixing AVX2 `double` loops from `8` → `4` lanes).
+  - Widened CUDA PTX detection to Blackwell `tcgen05.mma` and Hopper TMA `cp.async.bulk`.
+  - Attached `schemaHealth: { status: 'ok' | 'degraded', warnings }` to `analyzePost` / `analyzePostAsync` IR outputs and surfaced degraded warnings in VS Code.
+- **Standalone Multi-Version Profiler Importers (`importers.mjs`, `mouselens.mjs`, `extension.js`)**:
+  - Added `parseNcuCsv` duration unit normalization (`ns`/`us`/`ms`/`s`), Volta–Blackwell metric aliases (`Tensor Core Throughput`, `Memory Throughput`, `stall_short_scoreboard`, `bank_conflicts`), and `schemaHealth` diagnostics.
+  - Added `perf report -t ,` CSV support, plus direct standard Python/PyTorch importers (`parseKinetoTrace`, `parseSpeedscopeJson`, `parseScaleneJson` 1.x & 2.x) and unified auto-detect `importProfilerReport()` (`mouselens import --report <file>` and VS Code `mouselens.importReport`).
+
 ## [0.4.1] - 2026-12-16
 - **Linux/macOS Clang `-Rpass` Compatibility (`packages/core/index.mjs`)**:
   - Removed `#line 1` virtual path injection in `prepareCompileInputs()` so Clang `-Rpass` never falls back to enclosing function declaration lines (avoiding duplicate synthetic loops), and normalized `!isHeader` `targetFile` to `[targetFile, tempSrc]` across all 4 adapters.

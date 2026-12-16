@@ -47,7 +47,7 @@ mouselens/
 ## Quick Start
 
 ```bash
-# Run full test suite (34 tests: PRE AST, MSVC, Clang/GCC, CUDA nvcc, compile_commands, headers, delta, overlay, VSIX)
+# Run full test suite (37 tests: PRE AST, MSVC, Clang/GCC, CUDA nvcc, headers, delta, Kineto/Speedscope/Scalene/ncu/perf, VSIX)
 npm test
 
 # Inspect CPU or CUDA kernels from the CLI
@@ -55,10 +55,10 @@ npm run analyze
 npm run analyze:complex
 npm run analyze:cuda
 
-# Import real profiler outputs into .mouselens/overlay.json for VS Code Critical-Path gating
+# Import any standard profiler report (auto-detects ncu CSV, perf, PyTorch Kineto, py-spy Speedscope, Scalene 1.x/2.x, or mousetrap JSON)
+node packages/cli/mouselens.mjs import --report trace.json
 node packages/cli/mouselens.mjs import --ncu report.csv --source examples/kernels_cuda.cu
 node packages/cli/mouselens.mjs import --perf perf_srcline.txt
-node packages/cli/mouselens.mjs import --mousetrap report.json
 
 # Launch standalone browser micro-scope with live compilation (http://127.0.0.1:4173)
 npm run serve
@@ -71,7 +71,7 @@ npm run serve:cuda
 npm run package:vsix
 
 # Install into your local VS Code
-code --install-extension dist/mouselens-vscode-0.4.1.vsix
+code --install-extension dist/mouselens-vscode-0.4.2.vsix
 ```
 
 - **Shortcuts & Commands**:
