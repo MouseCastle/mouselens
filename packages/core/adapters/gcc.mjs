@@ -52,7 +52,7 @@ export function parseGccOptInfo(output, targetFile = null) {
     const line = parseInt(m[2], 10);
     const kind = m[3];
     const msg = m[4].trim();
-    const prev = byLine.get(line) || { code: 'NONE', reason: null, lanes: 1, messages: [] };
+    const prev = byLine.get(line) || { code: 'NONE', reason: null, vecBytes: null, lanes: 1, messages: [] };
     prev.messages.push(msg);
 
     if (kind === 'optimized' && /loop vectorized/i.test(msg)) {
@@ -60,8 +60,9 @@ export function parseGccOptInfo(output, targetFile = null) {
       prev.reason = null;
       const bytesM = msg.match(/using\s+(\d+)\s+byte\s+vectors/i);
       if (bytesM) {
-        const vecBytes = parseInt(bytesM[1], 10);
-        prev.lanes = Math.max(prev.lanes, Math.max(1, Math.round(vecBytes / 4)));
+        const vb = parseInt(bytesM[1], 10);
+        prev.vecBytes = Math.max(prev.vecBytes || 0, vb);
+        prev.lanes = Math.max(prev.lanes, Math.max(1, Math.round(vb / 4)));
       } else {
         prev.lanes = Math.max(prev.lanes, 4);
       }
@@ -142,6 +143,7 @@ function mergeGccRemarksInRange(vecByLine, lStart, lEnd) {
     if (r.code === 'VEC') {
       merged.code = 'VEC';
       merged.reason = null;
+      if (r.vecBytes) merged.vecBytes = Math.max(merged.vecBytes || 0, r.vecBytes);
       merged.lanes = Math.max(merged.lanes, r.lanes);
     } else if (merged.code !== 'VEC' && r.code === 'NOVEC') {
       merged.code = 'NOVEC';
@@ -163,7 +165,9 @@ export function matchGccLoopPost(loopEntry, buildResult) {
 
   const loopAsm = analyzeLoopDwarfAsm(buildResult.parsedAsm, [lStart, lEnd], elemBytes);
 
-  const lanes = vec ? vec.lanes : (loopAsm ? loopAsm.observedLanes : 1);
+  const lanes = vec?.vecBytes
+    ? Math.max(1, Math.round(vec.vecBytes / elemBytes))
+    : (loopAsm?.observedLanes || (vec?.code === 'VEC' ? Math.max(1, Math.round(16 / elemBytes)) : 1));
   const vecCode = vec ? vec.code : 'NONE';
   const vecReason = vec ? vec.reason : null;
   const regBits = loopAsm ? Math.max(loopAsm.regBits, lanes * elemBytes * 8) : Math.max(32, lanes * elemBytes * 8);

@@ -5,10 +5,21 @@
  */
 import { spawn, spawnSync } from 'node:child_process';
 
+function buildDeterministicEnv(env) {
+  return {
+    ...process.env,
+    LC_ALL: 'C',
+    LANG: 'C',
+    LANGUAGE: 'C',
+    VSLANG: '1033',
+    ...(env || {})
+  };
+}
+
 export function runProcessSync(bin, args, { cwd, env, windowsVerbatimArguments = false } = {}) {
   return spawnSync(bin, args, {
     cwd,
-    env,
+    env: buildDeterministicEnv(env),
     encoding: 'utf8',
     windowsVerbatimArguments,
     stdio: ['ignore', 'pipe', 'pipe']
@@ -27,7 +38,7 @@ export function runProcessAsync(bin, args, { cwd, env, signal = null, windowsVer
 
     const child = spawn(bin, args, {
       cwd,
-      env,
+      env: buildDeterministicEnv(env),
       windowsVerbatimArguments,
       stdio: ['ignore', 'pipe', 'pipe']
     });

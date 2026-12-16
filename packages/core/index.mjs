@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { IR_SCHEMA_VERSION, TARGET_PROFILES, detectTargetKind } from './ir.mjs';
 import { parsePreCompile, parseCudaPreCompile } from './pre-ast.mjs';
-import { compileWithMsvc, compileWithMsvcAsync, matchLoopPost, hasMsvc, resolveMsvcToolchain } from './adapters/msvc.mjs';
+import { compileWithMsvc, compileWithMsvcAsync, matchLoopPost, hasMsvc, resolveMsvcToolchain, parseMsvcVecReport } from './adapters/msvc.mjs';
 import { compileWithClang, compileWithClangAsync, matchClangLoopPost, hasClang, resolveClangBin, parseClangRemarks } from './adapters/clang.mjs';
 import { compileWithGcc, compileWithGccAsync, matchGccLoopPost, hasGcc, resolveGccBin, parseGccOptInfo } from './adapters/gcc.mjs';
 import { compileWithCuda, compileWithCudaAsync, matchCudaKernelPost, hasNvcc, resolveNvccBin, resolvePtxasBin, parsePtxEntries, resolveKernelKey } from './adapters/cuda.mjs';
@@ -29,11 +29,20 @@ import {
 import { computePostDelta, findMatchingBaselineLoop } from './delta.mjs';
 import { loadOverlay, findOverlayFile, getOverlayEntriesForFile, matchOverlayForLine, reanchorOverlayEntries, formatOverlayBadge } from './overlay.mjs';
 import { computeFixHints } from './fixes.mjs';
-import { parseNcuCsv, parsePerfReport, parseMousetrapReport, writeOverlayJson } from './importers.mjs';
+import {
+  parseNcuCsv,
+  parsePerfReport,
+  parseKinetoTrace,
+  parseSpeedscopeJson,
+  parseScaleneJson,
+  parseMousetrapReport,
+  importProfilerReport,
+  writeOverlayJson
+} from './importers.mjs';
 import { isAbortError } from './proc.mjs';
 
 export { parsePreCompile, parseCudaPreCompile } from './pre-ast.mjs';
-export { hasMsvc, resolveMsvcToolchain } from './adapters/msvc.mjs';
+export { hasMsvc, resolveMsvcToolchain, parseMsvcVecReport } from './adapters/msvc.mjs';
 export { hasClang, resolveClangBin, parseClangRemarks, matchClangLoopPost } from './adapters/clang.mjs';
 export { hasGcc, resolveGccBin, parseGccOptInfo, matchGccLoopPost } from './adapters/gcc.mjs';
 export { hasNvcc, resolveNvccBin, resolvePtxasBin, parsePtxEntries, resolveKernelKey } from './adapters/cuda.mjs';
@@ -51,7 +60,16 @@ export {
 export { computePostDelta, findMatchingBaselineLoop } from './delta.mjs';
 export { loadOverlay, findOverlayFile, getOverlayEntriesForFile, matchOverlayForLine, reanchorOverlayEntries, formatOverlayBadge } from './overlay.mjs';
 export { computeFixHints } from './fixes.mjs';
-export { parseNcuCsv, parsePerfReport, parseMousetrapReport, writeOverlayJson } from './importers.mjs';
+export {
+  parseNcuCsv,
+  parsePerfReport,
+  parseKinetoTrace,
+  parseSpeedscopeJson,
+  parseScaleneJson,
+  parseMousetrapReport,
+  importProfilerReport,
+  writeOverlayJson
+} from './importers.mjs';
 export { isAbortError } from './proc.mjs';
 export { IR_SCHEMA_VERSION, TARGET_PROFILES, CUDA_SM_SPECS, getCudaSmSpec, computeIdealLanes, hashSource, computeMemUtil, isCudaFile, detectTargetKind } from './ir.mjs';
 
@@ -309,6 +327,18 @@ function hasAnyObservedMatch(loops, profilesList) {
   return loops.some(l => profilesList.some(p => l.postCompile?.[p]?.status === 'observed'));
 }
 
+function computeCompileSchemaHealth(pre, loops, profilesList, adapter) {
+  if (pre.loops.length > 0 && !hasAnyObservedMatch(loops, profilesList)) {
+    return {
+      status: 'degraded',
+      warnings: [
+        `Compiler (${adapter}) exited 0, but compiler remarks/debug locations matched 0 of ${pre.loops.length} detected loops (check optimization flags, inlining, or localized compiler output).`
+      ]
+    };
+  }
+  return { status: 'ok', warnings: [] };
+}
+
 export function analyzePost(srcText, {
   fileName = 'kernels.cpp',
   sourcePath = '',
@@ -368,6 +398,7 @@ export function analyzePost(srcText, {
         compileCommandsUsed: Boolean(compileCtx),
         borrowedFromHostTu: Boolean(compileCtx?.borrowedFromHostTu),
         profiles: [resolvedArch],
+        schemaHealth: computeCompileSchemaHealth(pre, loops, [resolvedArch], 'cuda'),
         loops
       };
     }
@@ -423,6 +454,7 @@ export function analyzePost(srcText, {
       compileCommandsUsed: Boolean(compileCtx),
       borrowedFromHostTu: Boolean(compileCtx?.borrowedFromHostTu),
       profiles: profileNames,
+      schemaHealth: computeCompileSchemaHealth(pre, loops, profileNames, adapter),
       loops
     };
   } finally {
@@ -505,6 +537,7 @@ export async function analyzePostAsync(srcText, {
         compileCommandsUsed: Boolean(compileCtx),
         borrowedFromHostTu: Boolean(compileCtx?.borrowedFromHostTu),
         profiles: [resolvedArch],
+        schemaHealth: computeCompileSchemaHealth(pre, loops, [resolvedArch], 'cuda'),
         loops
       };
     }
@@ -571,6 +604,7 @@ export async function analyzePostAsync(srcText, {
       compileCommandsUsed: Boolean(compileCtx),
       borrowedFromHostTu: Boolean(compileCtx?.borrowedFromHostTu),
       profiles: profileNames,
+      schemaHealth: computeCompileSchemaHealth(pre, loops, profileNames, adapter),
       loops
     };
   } finally {

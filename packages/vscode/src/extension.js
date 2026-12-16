@@ -743,6 +743,11 @@ async function activate(context) {
       const label = ir.targetKind === 'gpu' ? `CUDA ${ir.profiles[0]}` : `${ir.adapter || 'cpu'}:${activeProfile}`;
       const dbTag = ir.compileCommandsUsed ? (ir.borrowedFromHostTu ? ' [header→host TU]' : ' [compile_commands.json]') : '';
       output.appendLine(`[${new Date().toISOString()}] Compiled ${fileName} (${ir.loops.length} ${ir.targetKind === 'gpu' ? 'kernels' : 'loops'}, ${label}${dbTag}) in ${elapsed}ms [${runtime.mode}]`);
+      if (ir.schemaHealth && ir.schemaHealth.status !== 'ok') {
+        const warnText = (ir.schemaHealth.warnings || []).join(' ');
+        output.appendLine(`[${new Date().toISOString()}] SCHEMA HEALTH (${ir.schemaHealth.status}): ${warnText}`);
+        vscode.window.showWarningMessage(`mouselens (${ir.schemaHealth.status}): ${warnText.slice(0, 200)}`);
+      }
       vscode.window.setStatusBarMessage(`mouselens: compiled ${ir.loops.length} ${ir.targetKind === 'gpu' ? 'kernels' : 'loops'} (${label}${dbTag}, ${elapsed}ms)`, 3500);
     } catch (err) {
       if (core.isAbortError(err)) return;
@@ -867,25 +872,32 @@ async function activate(context) {
     }
     try {
       const content = fs.readFileSync(reportPath, 'utf8');
-      const ext = path.extname(reportPath).toLowerCase();
-      let overlay;
-      if (ext === '.csv') {
-        const kernelLocations = {};
-        if (ed && isSupportedDoc(ed.document)) {
-          const pre = core.analyzePre(ed.document.getText(), { fileName: path.basename(ed.document.fileName) });
-          for (const l of pre.loops) kernelLocations[l.fnName] = { file: ed.document.fileName, line: l.source.innerLoopLine };
-        }
-        overlay = core.parseNcuCsv(content, { kernelLocations, defaultFile: ed ? ed.document.fileName : '' });
-      } else if (ext === '.json') {
-        overlay = core.parseMousetrapReport(content, { defaultFile: ed ? ed.document.fileName : '' });
-      } else {
-        overlay = core.parsePerfReport(content);
+      const kernelLocations = {};
+      if (ed && isSupportedDoc(ed.document)) {
+        const pre = core.analyzePre(ed.document.getText(), { fileName: path.basename(ed.document.fileName) });
+        for (const l of pre.loops) kernelLocations[l.fnName] = { file: ed.document.fileName, line: l.source.innerLoopLine };
       }
+      const overlay = core.importProfilerReport(content, {
+        format: 'auto',
+        filePath: reportPath,
+        kernelLocations,
+        defaultFile: ed ? ed.document.fileName : ''
+      });
       const outPath = path.join(ws.uri.fsPath, '.mouselens', 'overlay.json');
       core.writeOverlayJson(outPath, overlay);
       overlayCache.clear();
       if (ed) updateDecorations(ed);
-      vscode.window.setStatusBarMessage(`mouselens: imported ${overlay.entries.length} entries (${overlay.source}) -> .mouselens/overlay.json`, 3500);
+
+      const health = overlay.schemaHealth;
+      if ((health && health.status !== 'ok') || overlay.entries.length === 0) {
+        const warnText = (health && health.warnings && health.warnings.length > 0)
+          ? health.warnings.join(' ')
+          : `Imported 0 entries from ${path.basename(reportPath)}.`;
+        output.appendLine(`[${new Date().toISOString()}] IMPORT WARNING (${overlay.source}/${health ? health.status : 'empty'}): ${warnText}`);
+        vscode.window.showWarningMessage(`mouselens import (${overlay.source}): ${warnText.slice(0, 220)}`);
+      } else {
+        vscode.window.setStatusBarMessage(`mouselens: imported ${overlay.entries.length} entries (${overlay.source}) -> .mouselens/overlay.json`, 3500);
+      }
     } catch (err) {
       vscode.window.showErrorMessage(`mouselens import error: ${String(err.message || err).slice(0, 200)}`);
     }

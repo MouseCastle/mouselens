@@ -15,6 +15,7 @@ import {
   hasClang,
   hasGcc,
   resolveMsvcToolchain,
+  parseMsvcVecReport,
   hasNvcc,
   isAbortError,
   IR_SCHEMA_VERSION,
@@ -42,7 +43,11 @@ import {
   computeFixHints,
   parseNcuCsv,
   parsePerfReport,
-  parseMousetrapReport
+  parseKinetoTrace,
+  parseSpeedscopeJson,
+  parseScaleneJson,
+  parseMousetrapReport,
+  importProfilerReport
 } from '../packages/core/index.mjs';
 import { renderHoverSvg, renderHoverSvgDataUri, renderOverlayHoverSvg, renderOverlayHoverSvgDataUri } from '../packages/viz/micro-svg.mjs';
 import { startServer } from '../packages/cli/mouselens.mjs';
@@ -1199,5 +1204,151 @@ describe('mouselens Sprint 2 · Dynamic Baselines, Modern C++/GPU, Ghost Markers
     assert.equal(cvRes.asmLines.length, 3);
     assert.equal(cvRes.asmLines[0].srcLine, 30);
     assert.ok(cvRes.bottleneck.arithIntensity > 0);
+  });
+});
+
+describe('mouselens v0.4.2 · Compiler & Profiler Version Compatibility Suite', () => {
+  it('parses localized Korean MSVC C5001/C5002 diagnostics, GCC double 32B -> 4 lanes, and CUDA Blackwell/Hopper TMA PTX', () => {
+    const koMsvcOut = [
+      'D:\\repo\\kernels.cpp(14) : 정보 C5002: 루프가 이유 \'1200\' 때문에 벡터화되지 않았습니다.',
+      'D:\\repo\\kernels.cpp(28) : 정보 C5001: 루프가 벡터화되었습니다.'
+    ].join('\n');
+    const msvcVec = parseMsvcVecReport(koMsvcOut, 'kernels.cpp');
+    assert.equal(msvcVec.get(14).code, 'C5002');
+    assert.equal(msvcVec.get(14).reason, '1200');
+    assert.equal(msvcVec.get(28).code, 'C5001');
+
+    // GCC 32-byte vectors on `double` (elemBytes = 8) must report 4 lanes (not 8)
+    const gccOut = 'dbl_kernel.cpp:10:3: optimized: loop vectorized using 32 byte vectors';
+    const gMap = parseGccOptInfo(gccOut, 'dbl_kernel.cpp');
+    assert.equal(gMap.get(10).vecBytes, 32);
+    const gccPost = matchGccLoopPost(
+      { source: { loopLines: [10, 12], innerLoopLine: 10 }, preCompile: { elemBytes: 8, strideElems: 1, layoutOrder: 'row', shape: 'map' } },
+      { compiler: 'g++ -O3 (precise)', vecByLine: gMap, parsedAsm: null }
+    );
+    assert.equal(gccPost.lanes, 4, 'AVX2 32B vector of double (8B) must be 4 lanes');
+
+    // CUDA 12/13 Blackwell tcgen05.mma & Hopper TMA cp.async.bulk
+    const bwPtx = [
+      '.file 1 "blackwell.cu"',
+      '.visible .entry bw_gemm(.param .u64 p0) {',
+      '  .loc 1 5 1',
+      '  cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%r1], [%rd1, {%r2, %r3}], [%r4];',
+      '  tcgen05.mma.cta_group::1.kind::f16 [%r5], %rd2, %rd3, %r6, %p1;',
+      '}'
+    ].join('\n');
+    const bwBlocks = parsePtxEntries(bwPtx, 'blackwell.cu');
+    assert.equal(bwBlocks.get('bw_gemm').tensorCoreOps, 1);
+    assert.equal(bwBlocks.get('bw_gemm').asyncCopyOps, 1);
+  });
+
+  it('imports PyTorch Kineto (valid & missing-stack), py-spy Speedscope, and Scalene 1.x/2.x JSON directly into .py Runtime Hover SVG', () => {
+    // 1. PyTorch Kineto with_stack=True (Windows & POSIX paths)
+    const kinetoValid = {
+      traceEvents: [
+        { ph: 'X', cat: 'python_function', name: 'C:\\proj\\train.py(42): forward_step', ts: 100, dur: 500, tid: 1 },
+        { ph: 'X', cat: 'cuda_runtime', name: 'cudaLaunchKernel', ts: 150, dur: 10, tid: 1, args: { correlation: 77 } },
+        { ph: 'X', cat: 'cuda_runtime', name: 'cudaStreamSynchronize', ts: 400, dur: 30, tid: 1, args: { correlation: 78 } },
+        { ph: 'X', cat: 'kernel', name: 'ampere_fp16_s16816gemm', ts: 170, dur: 900, tid: 7, args: { correlation: 77 } }
+      ]
+    };
+    const kOv = importProfilerReport(JSON.stringify(kinetoValid), { filePath: 'trace.json' });
+    assert.equal(kOv.source, 'kineto');
+    assert.equal(kOv.schemaHealth.status, 'ok');
+    assert.equal(kOv.entries.length, 1);
+    assert.equal(kOv.entries[0].line, 42);
+    assert.equal(kOv.entries[0].critical, true);
+    assert.match(kOv.entries[0].tag, /GPU 100%.*sync/);
+    const pySvg = renderOverlayHoverSvg({ entry: kOv.entries[0], source: kOv.source });
+    assert.match(pySvg, /^<svg\b/);
+    assert.match(pySvg, /CRIT · kineto/);
+
+    // 2. Kineto missing python_function frames -> schemaHealth.status === 'partial'
+    const kinetoNoStack = {
+      traceEvents: [
+        { ph: 'X', cat: 'kernel', name: 'gemm_kernel', ts: 10, dur: 200, tid: 7, args: { correlation: 1 } }
+      ]
+    };
+    const kPartial = importProfilerReport(kinetoNoStack);
+    assert.equal(kPartial.schemaHealth.status, 'partial');
+    assert.match(kPartial.schemaHealth.warnings[0], /with_stack=True/);
+
+    // 3. py-spy Speedscope JSON
+    const speedscope = {
+      shared: {
+        frames: [
+          { name: 'train_loop', file: 'train.py', line: 15 },
+          { name: 'attn_proj', file: 'train.py', line: 88 }
+        ]
+      },
+      profiles: [
+        { type: 'sampled', samples: [[0, 1], [0]], weights: [90, 10] }
+      ]
+    };
+    const ssOv = importProfilerReport(speedscope);
+    assert.equal(ssOv.source, 'speedscope');
+    assert.equal(ssOv.schemaHealth.status, 'ok');
+    assert.equal(ssOv.entries[0].line, 88);
+    assert.equal(ssOv.entries[0].pctTime, 90);
+
+    // 4. Scalene 1.x & 2.x JSON + unrecognized keys partial warning
+    const scaleneMix = {
+      files: {
+        'model.py': {
+          lines: [
+            { lineno: 21, n_cpu_percent_python: 45, n_cpu_percent_c: 15, n_gpu_percent: 30, n_copy_mb_s: 250 },
+            { lineno: 34, cpu_percent_python: 12, cpu_percent_c: 8, gpu_percent: 55 }
+          ]
+        }
+      }
+    };
+    const scOv = importProfilerReport(scaleneMix);
+    assert.equal(scOv.source, 'scalene');
+    assert.equal(scOv.schemaHealth.status, 'ok');
+    assert.equal(scOv.entries.length, 2);
+    assert.match(scOv.entries[0].tag, /Py 45% · Native 15% · GPU 30%/);
+    assert.match(scOv.entries[1].tag, /Py 12% · Native 8% · GPU 55%/);
+
+    const scaleneUnknown = { files: { 'model.py': { lines: [{ lineno: 10, future_metric: 99 }] } } };
+    const scPartial = importProfilerReport(scaleneUnknown);
+    assert.equal(scPartial.schemaHealth.status, 'partial');
+  });
+
+  it('normalizes mixed ns/us Nsight Compute CSV units, recognizes Volta/Hopper aliases, flags unknown columns, and parses perf CSV', () => {
+    // Mixed units: Kernel A is 1000 us, Kernel B is 100000 ns (= 100 us) -> A must be ~90.9%, B ~9.1%
+    const mixedNcu = [
+      '"ID","Kernel Name","Metric Name","Metric Unit","Metric Value"',
+      '"0","flash_attn_fwd(half*)","Duration","us","1000"',
+      '"0","flash_attn_fwd(half*)","Tensor Core Throughput","%","68.2"',
+      '"0","flash_attn_fwd(half*)","Memory Throughput","%","82.5"',
+      '"1","layernorm_fwd(half*)","gpu__time_duration.sum","ns","100000"',
+      '"1","layernorm_fwd(half*)","Compute (SM) Throughput","%","24.0"'
+    ].join('\n');
+    const ncuOv = importProfilerReport(mixedNcu, { filePath: 'ncu_2025.csv', defaultFile: 'attn.cu' });
+    assert.equal(ncuOv.source, 'ncu');
+    assert.equal(ncuOv.schemaHealth.status, 'ok');
+    const attn = ncuOv.entries.find(e => e.kernel === 'flash_attn_fwd');
+    const ln = ncuOv.entries.find(e => e.kernel === 'layernorm_fwd');
+    assert.ok(attn.pctTime > 90 && attn.pctTime < 92, `Expected ~90.9%, got ${attn.pctTime}`);
+    assert.ok(ln.pctTime > 8 && ln.pctTime < 10, `Expected ~9.1%, got ${ln.pctTime}`);
+    assert.match(attn.tag, /TC 68% · HBM 83%/);
+
+    // Unknown NCU metrics -> schemaHealth.status === 'partial'
+    const unknownNcu = [
+      '"ID","Kernel Name","Metric Name","Metric Unit","Metric Value"',
+      '"0","custom_k()","vendor__custom_counter_xyz","count","12345"'
+    ].join('\n');
+    const ncuPartial = parseNcuCsv(unknownNcu);
+    assert.equal(ncuPartial.schemaHealth.status, 'partial');
+    assert.match(ncuPartial.schemaHealth.warnings[0], /vendor__custom_counter_xyz/);
+
+    // Field-separated perf report (`perf report -F overhead,srcline,sym -t ,`)
+    const perfCsv = '38.50%,matmul.cpp:44,[.] gemm_avx2\n1.20%,matmul.cpp:10,[.] init_buf\n';
+    const perfOv = parsePerfReport(perfCsv);
+    assert.equal(perfOv.schemaHealth.status, 'ok');
+    assert.equal(perfOv.entries.length, 2);
+    assert.equal(perfOv.entries[0].line, 44);
+    assert.equal(perfOv.entries[0].critical, true);
+    assert.equal(perfOv.entries[1].critical, false);
   });
 });

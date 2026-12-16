@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { analyzePre, analyzePost, analyzePostAsync, parseNcuCsv, parsePerfReport, parseMousetrapReport, writeOverlayJson } from '../core/index.mjs';
+import { analyzePre, analyzePost, analyzePostAsync, importProfilerReport, writeOverlayJson } from '../core/index.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const VIZ_JS_PATH = path.resolve(__dirname, '../viz/micro-scope.js');
@@ -391,28 +391,40 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
       const i = args.indexOf(flag);
       return i !== -1 && args[i + 1] ? args[i + 1] : '';
     };
+    const reportPath = getOpt('--report');
     const ncuPath = getOpt('--ncu');
     const perfPath = getOpt('--perf');
-    const mtPath = getOpt('--mousetrap');
+    const jsonPath = getOpt('--json') || getOpt('--mousetrap');
     const outPath = getOpt('--out') || path.join(process.cwd(), '.mouselens', 'overlay.json');
     const srcHint = getOpt('--source') || '';
 
-    let overlay = null;
-    if (ncuPath) {
-      const kernelLocations = {};
-      if (srcHint && fs.existsSync(srcHint)) {
-        const pre = analyzePre(fs.readFileSync(srcHint, 'utf8'), { fileName: path.basename(srcHint) });
-        for (const l of pre.loops) kernelLocations[l.fnName] = { file: srcHint, line: l.source.innerLoopLine };
-      }
-      overlay = parseNcuCsv(fs.readFileSync(path.resolve(ncuPath), 'utf8'), { kernelLocations, defaultFile: srcHint });
-    } else if (perfPath) {
-      overlay = parsePerfReport(fs.readFileSync(path.resolve(perfPath), 'utf8'));
-    } else if (mtPath) {
-      overlay = parseMousetrapReport(fs.readFileSync(path.resolve(mtPath), 'utf8'));
-    } else {
-      console.error('Usage: mouselens import <--ncu file.csv | --perf report.txt | --mousetrap report.json> [--source file.cu] [--out .mouselens/overlay.json]');
+    const inputPath = reportPath || ncuPath || perfPath || jsonPath;
+    if (!inputPath) {
+      console.error('Usage: mouselens import <--report file | --ncu file.csv | --perf report.txt | --json report.json> [--source file.cu] [--out .mouselens/overlay.json]');
       process.exit(1);
     }
+
+    const kernelLocations = {};
+    if (srcHint && fs.existsSync(srcHint)) {
+      const pre = analyzePre(fs.readFileSync(srcHint, 'utf8'), { fileName: path.basename(srcHint) });
+      for (const l of pre.loops) kernelLocations[l.fnName] = { file: srcHint, line: l.source.innerLoopLine };
+    }
+
+    const format = ncuPath ? 'ncu' : (perfPath ? 'perf' : (jsonPath ? 'json' : 'auto'));
+    const absInput = path.resolve(inputPath);
+    const overlay = importProfilerReport(fs.readFileSync(absInput, 'utf8'), {
+      format,
+      filePath: absInput,
+      kernelLocations,
+      defaultFile: srcHint
+    });
+
+    if (overlay.schemaHealth && overlay.schemaHealth.status !== 'ok') {
+      for (const w of (overlay.schemaHealth.warnings || [])) {
+        console.error(`[mouselens schemaHealth:${overlay.schemaHealth.status}] ${w}`);
+      }
+    }
+
     const written = writeOverlayJson(outPath, overlay);
     console.log(`mouselens: wrote ${overlay.entries.length} overlay entries (${overlay.source}) -> ${written}`);
     process.exit(0);

@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { computeMemUtil } from '../ir.mjs';
-import { runProcessAsync } from '../proc.mjs';
+import { runProcessSync, runProcessAsync } from '../proc.mjs';
 import { matchesTargetFile } from './dwarf-asm.mjs';
 
 let cachedMsvcEnv = null;
@@ -320,18 +320,14 @@ function parseProcLoopsByLine(procText) {
   return { asmLoops, totalProcGuardBranches };
 }
 
-function finishMsvcBuild(tc, extraFlags, res, asmPath, targetFile) {
-  if (res.error || res.status !== 0) {
-    const detail = (res.stdout || res.stderr || res.error?.message || 'cl.exe compile failed').trim();
-    throw new Error(`MSVC compile failed: ${detail.slice(0, 300)}`);
-  }
-
-  const stdout = res.stdout || '';
-  const asmText = fs.readFileSync(asmPath, 'utf8');
-
+/**
+ * Parses MSVC `/Qvec-report:2` output across English (`info C5001:`) and localized
+ * Visual Studio installations (e.g. Korean `정보 C5002:`, Japanese `情報 C5002:`).
+ */
+export function parseMsvcVecReport(stdout, targetFile = null) {
   const vecByLine = new Map();
-  for (const rawLn of stdout.split(/\r?\n/)) {
-    const m = rawLn.match(/^(.+?)\((\d+)\)\s*:\s*info\s+(C5001|C5002)\s*:\s*(.*)$/i);
+  for (const rawLn of String(stdout || '').split(/\r?\n/)) {
+    const m = rawLn.match(/^(.+?)\((\d+)\)\s*:\s*(?:info|[^:\s]+)\s+(C5001|C5002)\s*:\s*(.*)$/i);
     if (!m) continue;
     if (targetFile && !matchesTargetFile(m[1].trim(), targetFile)) continue;
     const lineNo = parseInt(m[2], 10);
@@ -342,6 +338,18 @@ function finishMsvcBuild(tc, extraFlags, res, asmPath, targetFile) {
       vecByLine.set(lineNo, { code, reason: rm ? rm[1] : null });
     }
   }
+  return vecByLine;
+}
+
+function finishMsvcBuild(tc, extraFlags, res, asmPath, targetFile) {
+  if (res.error || res.status !== 0) {
+    const detail = (res.stdout || res.stderr || res.error?.message || 'cl.exe compile failed').trim();
+    throw new Error(`MSVC compile failed: ${detail.slice(0, 300)}`);
+  }
+
+  const stdout = res.stdout || '';
+  const asmText = fs.readFileSync(asmPath, 'utf8');
+  const vecByLine = parseMsvcVecReport(stdout, targetFile);
 
   const procs = new Map();
   const procRe = /^(\?[^\s]+)\s+PROC\b[\s\S]*?;\s*(\w+)(?:<[^>]*>)?,[\s\S]*?^\1\s+ENDP\b.*$/gm;
@@ -380,7 +388,7 @@ export function compileWithMsvc(srcFile, workDir, profileName, extraFlags = [], 
   const asmPath = path.join(workDir, `out_${profileName}.asm`);
   const objPath = path.join(workDir, `out_${profileName}.obj`);
   const args = buildMsvcArgs(srcFile, asmPath, objPath, extraFlags);
-  const res = spawnSync(tc.bin, args, { env: tc.env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  const res = runProcessSync(tc.bin, args, { env: tc.env });
   return finishMsvcBuild(tc, extraFlags, res, asmPath, targetFile);
 }
 
