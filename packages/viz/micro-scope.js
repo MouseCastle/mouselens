@@ -142,13 +142,24 @@
       ctx.textAlign = 'left';
 
       if (dirty || !post) {
-        ctx.fillStyle = C.blue;
-        ctx.fillText('PRE · ' + (isBank ? 'shared-tile (' + (pre.sharedCols || 32) + ' cols)' : 'global stride ' + pre.strideElems + '×4B'), lx, 11);
+        const preEb = (pre && pre.elemBytes) || 4;
+        const preStride = assumedStrideElems != null ? Math.max(1, Number(assumedStrideElems)) : (pre.strideElems || 1);
+        const preUtil = assumedStrideElems != null ? computeAssumedMemoryUtil(preStride, preEb, 128) : null;
+        const preStrided = preUtil != null && preUtil < 0.5;
+        ctx.fillStyle = preStrided ? C.orange : C.blue;
+        const preHdr = isBank
+          ? 'PRE · shared-tile (' + (pre.sharedCols || 32) + ' cols)'
+          : (assumedStrideElems != null
+            ? 'PRE · stride ' + (preStride * preEb) + 'B · ' + Math.round((1 - preUtil) * 100) + '% wasted (assumed s=' + preStride + ')'
+            : 'PRE · global stride ' + preStride + '×' + preEb + 'B');
+        ctx.fillText(preHdr, lx, 11);
         for (let i = 0; i < 32; i++) {
           const x = lx + i * cw;
-          ctx.fillStyle = C.soft;
+          const used = preStrided ? (i % Math.min(32, preStride) === 0) : false;
+          ctx.fillStyle = preStrided ? (used ? C.orange : C.orangeFill) : (assumedStrideElems === 1 ? C.tealFill : C.soft);
           ctx.fillRect(x + 0.5, memY, cw - 1, memH);
-          ctx.strokeStyle = C.hair; ctx.lineWidth = 0.7;
+          ctx.strokeStyle = preStrided ? (used ? C.orange : C.hair) : (assumedStrideElems === 1 ? C.teal : C.hair);
+          ctx.lineWidth = 0.7;
           ctx.strokeRect(x + 0.5, memY, cw - 1, memH);
         }
         const bw = 248, bh = 24, bx = lx + (tw - bw) / 2, by = 60;
@@ -390,17 +401,27 @@
 
       ctx.font = '700 9.5px monospace';
       if (dirty || !post) {
-        ctx.fillStyle = C.blue;
-        ctx.fillText('PRE · ' + pre.shape + ' · stride ' + pre.strideBytes + 'B' + (pre.layoutOrder === 'aos' ? ' (AoS)' : ''), lx, 11);
+        const preUtil = assumedStrideElems != null ? computeAssumedMemoryUtil(stride, elemBytes, 64) : null;
+        ctx.fillStyle = (preUtil != null && preUtil < 0.5) ? C.orange : C.blue;
+        const preNote = assumedStrideElems != null
+          ? 'PRE · stride ' + (stride * elemBytes) + 'B · ' + Math.round((1 - preUtil) * 100) + '% line wasted (assumed s=' + stride + ')'
+          : 'PRE · ' + pre.shape + ' · stride ' + pre.strideBytes + 'B' + (pre.layoutOrder === 'aos' ? ' (AoS)' : '');
+        ctx.fillText(preNote, lx, 11);
       } else {
+        const effUtil = measuredUtil != null
+          ? Math.min(1, Math.max(0.0625, Number(measuredUtil)))
+          : (assumedStrideElems != null ? computeAssumedMemoryUtil(stride, elemBytes, 64) : (post.cacheUtil != null ? post.cacheUtil : 1));
+        const effStepBytes = assumedStrideElems != null ? (stride * elemBytes) : (post.stepBytes || stride * elemBytes);
         ctx.fillStyle = (isGather || stride > 1 || !isVec) ? C.orange : C.teal;
-        const topNote = isGather
-          ? 'AoS ' + post.stepBytes + 'B stride · gather/perm ×' + (bn.gatherScatterOps || 0) + '  (baseline: 0)'
-          : (stride > 1
-            ? 'stride ' + post.stepBytes + 'B · ' + Math.round((1 - (post.cacheUtil || 0.125)) * 100) + '% line wasted  (baseline: ' + elemBytes + 'B)'
-            : (isVec
-              ? '64B contiguous · ' + effLanes + '/' + idealLanes + ' ' + isaLabel + '  (baseline: ' + idealLanes + '/' + idealLanes + ')'
-              : 'scalar ' + effLanes + '/' + idealLanes + ' · ' + Math.max(0, idealLanes - effLanes) + ' lanes idle  (baseline: ' + idealLanes + '/' + idealLanes + ')'));
+        const topNote = isGather && assumedStrideElems == null
+          ? 'AoS ' + effStepBytes + 'B stride · gather/perm ×' + (bn.gatherScatterOps || 0) + '  (baseline: 0)'
+          : (assumedStrideElems != null
+            ? 'stride ' + effStepBytes + 'B · ' + Math.round((1 - effUtil) * 100) + '% line wasted (assumed s=' + stride + ')'
+            : (stride > 1
+              ? 'stride ' + effStepBytes + 'B · ' + Math.round((1 - effUtil) * 100) + '% line wasted  (baseline: ' + elemBytes + 'B)'
+              : (isVec
+                ? '64B contiguous · ' + effLanes + '/' + idealLanes + ' ' + isaLabel + '  (baseline: ' + idealLanes + '/' + idealLanes + ')'
+                : 'scalar ' + effLanes + '/' + idealLanes + ' · ' + Math.max(0, idealLanes - effLanes) + ' lanes idle  (baseline: ' + idealLanes + '/' + idealLanes + ')')));
         ctx.fillText(topNote, lx, 11);
       }
 

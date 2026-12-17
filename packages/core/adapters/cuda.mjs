@@ -178,13 +178,14 @@ export function parsePtxEntries(ptxText, targetFile = null) {
       if (l.startsWith('.loc')) continue;
       ptxLines.push(l);
 
-      // Update `%tid.x` and `.param` taint sets
+      // Update `%tid.x` and `.param` taint sets (strip leading predicate `@%p1` / `@!%p2`)
       let hitParametricGlobal = false;
-      const ldParamM = l.match(/^ld\.param\S*\s+(%\w+)\s*,/);
+      const insn = l.replace(/^@!?%p\d+\s+/, '');
+      const ldParamM = insn.match(/^ld\.param\S*\s+(%\w+)\s*,/);
       if (ldParamM) {
         paramTainted.add(ldParamM[1]);
       } else {
-        const opM = l.match(/^(mov|cvt|shl|mul|mad|add)\S*\s+(%\w+)\s*,\s*(.+?);?$/);
+        const opM = insn.match(/^(mov|cvt|shl|mul|mad|add)\S*\s+(%\w+)\s*,\s*(.+?);?$/);
         if (opM) {
           const op = opM[1];
           const dst = opM[2];
@@ -208,8 +209,8 @@ export function parsePtxEntries(ptxText, targetFile = null) {
             else if (tidTainted.has(a)) tidTainted.add(dst);
             else if (paramTainted.has(a)) paramTainted.add(dst);
           }
-        } else if (/^(?:ld|st)\.global\b/.test(l)) {
-          const addrM = l.match(/\[(%\w+)/);
+        } else if (/^(?:ld|st)\.global\b/.test(insn)) {
+          const addrM = insn.match(/\[(%\w+)/);
           if (addrM && scaledAddrTainted.has(addrM[1])) {
             ptxParametricStride = true;
             hitParametricGlobal = true;
@@ -248,8 +249,14 @@ export function parsePtxEntries(ptxText, targetFile = null) {
     const dp4aOps = (body.match(/\bdp4a\.[us]32\.[us]32\b/g) || []).length;
     const addMulOps = (body.match(/\b(?:add|mul|sub)\.(?:f32|f16|f16x2|bf16|bf16x2)\b/g) || []).length;
     const condBranches = (body.match(/@%p\d+\s+bra\b/g) || []).length;
-    const shlStrideM = body.match(/shl\.b32\s+%r\d+,\s*%r\d+,\s*(\d+)/);
-    const ptxStrideElems = shlStrideM ? (1 << parseInt(shlStrideM[1], 10)) : 1;
+    // Ignore `shl.b32 ..., 1|2` byte-size scaling (sizeof(half)/sizeof(float)) so coalesced kernels never report 4-element stride
+    let ptxStrideElems = 1;
+    const shlRe = /shl\.b32\s+%r\d+,\s*%r\d+,\s*(\d+)/g;
+    let shlM;
+    while ((shlM = shlRe.exec(body)) !== null) {
+      const sh = parseInt(shlM[1], 10);
+      if (sh >= 3) ptxStrideElems = Math.max(ptxStrideElems, 1 << sh);
+    }
 
     blocks.set(kName, {
       mangledName: kName,

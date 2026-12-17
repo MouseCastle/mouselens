@@ -50,7 +50,7 @@ mouselens/
 ## Quick Start
 
 ```bash
-# Run full test suite (55 tests: PRE AST, affine runtime-stride, PTX provenance, What-If, MSVC, Clang/GCC, CUDA nvcc, template matrix, .cuh __device__, fast-path/cache, llama.cpp hardening, density gating, contract guardrails, profilers, VSIX)
+# Run full test suite (56 tests: PRE AST, affine runtime-stride, PTX provenance, What-If, MSVC, Clang/GCC, CUDA nvcc, template matrix, .cuh __device__, fast-path/cache, llama.cpp hardening, density gating, contract guardrails, profilers, VSIX)
 npm test
 
 # Inspect CPU or CUDA kernels from the CLI
@@ -74,7 +74,7 @@ npm run serve:cuda
 npm run package:vsix
 
 # Install into your local VS Code
-code --install-extension dist/mouselens-vscode-0.6.0.vsix
+code --install-extension dist/mouselens-vscode-0.6.1.vsix
 ```
 
 - **Shortcuts & Commands**:

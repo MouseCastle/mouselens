@@ -4,6 +4,12 @@ All notable changes to `mouselens` are documented here.
 Package versions (`package.json` & `packages/vscode/package.json`) follow Lockstep SemVer (`0.MINOR.PATCH` pre-1.0).
 `IR_SCHEMA_VERSION` (`packages/core/ir.mjs`) is bumped independently only when the IR schema contract changes.
 
+## [0.6.1] - 2026-12-17
+- **CUDA & What-If Micro-Hardening (`cuda.mjs`, `affine-stride.mjs`, `micro-scope.js`, `micro-svg.mjs`)**:
+  - Stripped leading PTX predicate prefixes (`@%p1`, `@!%p2`) before `%tid.x × %param` taint propagation and global load/store detection, and ignored 1–2 bit `shl.b32` byte-size scaling (`sizeof(half)`/`sizeof(float)`) so guarded coalesced kernels never report false 4-element stride.
+  - Upgraded `collectCudaThreadAliases` to split top-level comma-separated declarators (`int tx = threadIdx.x, ty = threadIdx.y;`, `const int gx = ..., gy = ...;`) so multi-declarator transpose kernels accurately classify as `definite-strided`.
+  - Synced top CPU/GPU stride & waste banner strings in `micro-scope.js` and `micro-svg.mjs` with `assumedStrideElems` (`stride 32B · 88% line wasted (assumed s=8)`) and enabled What-If preview on uncompiled `PRE` states (`npm test`: 56 tests).
+
 ## [0.6.0] - 2026-12-17
 - **Zero-Touch Runtime Stride, Coalescing Provenance, 0ms What-If Toggle & Hardware Overlays (`affine-stride.mjs`, `pre-ast.mjs`, `cuda.mjs`, `fixes.mjs`, `micro-scope.js`, `micro-svg.mjs`, `importers.mjs`, `overlay.mjs`, `extension.js`)**:
   - **Sub-Millisecond Affine Subscript Classifier (`affine-stride.mjs`, `pre-ast.mjs`)**: Added pure linear bracket/token scanner classifying `unit` (`coalesced`), `definite-strided` (`in[tx * N + ty]` -> `copy · ⚠ uncoalesced s=N`, never falsely labeled `coalesced`), `parametric-stride` (`in[tid * s]`, `x[i * step]`, `i += step` -> `? runtime-stride`), `indirect-gather` (`table[idx[i]]` -> `? runtime-gather`), and 64b/128b vector pack casts with symbolic pitch (`float4` + `row * lda + tx` -> `runtimeAlignContract`).

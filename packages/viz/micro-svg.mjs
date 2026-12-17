@@ -112,8 +112,16 @@ export function renderHoverSvg({
     els.push(`<text x="${lx - 5}" y="29" font-family="ui-monospace,Consolas,monospace" font-size="8.5" font-weight="700" fill="${pal.muted}" text-anchor="end">${isBank ? '32bank' : '128B'}</text>`);
 
     if (dirty || !post) {
-      els.push(`<text x="${lx}" y="12" font-family="ui-monospace,Consolas,monospace" font-size="9" font-weight="700" fill="${pal.blue}">PRE · ${isBank ? 'shared-tile' : 'global s' + (pre.strideElems || 1)}</text>`);
-      els.push(`<rect x="${lx}" y="${memY}" width="${tw}" height="${memH}" rx="2" fill="${pal.soft}" stroke="${pal.hair}" stroke-width="0.8"/>`);
+      const preEb = (pre && pre.elemBytes) || 4;
+      const preStride = assumedStrideElems != null ? Math.max(1, Number(assumedStrideElems)) : (pre.strideElems || 1);
+      const preUtil = assumedStrideElems != null ? computeAssumedMemoryUtil(preStride, preEb, 128) : null;
+      const preHdr = isBank
+        ? 'PRE · shared-tile'
+        : (assumedStrideElems != null
+          ? `PRE · stride ${preStride * preEb}B · ${Math.round((1 - preUtil) * 100)}% wasted (assumed s=${preStride})`
+          : `PRE · global s${preStride}`);
+      els.push(`<text x="${lx}" y="12" font-family="ui-monospace,Consolas,monospace" font-size="9" font-weight="700" fill="${(preUtil != null && preUtil < 0.5) ? pal.orange : pal.blue}">${escXml(preHdr)}</text>`);
+      els.push(`<rect x="${lx}" y="${memY}" width="${tw}" height="${memH}" rx="2" fill="${(preUtil != null && preUtil < 0.5) ? pal.orangeFill : pal.soft}" stroke="${(preUtil != null && preUtil < 0.5) ? pal.orange : pal.hair}" stroke-width="0.8"/>`);
       els.push(`<rect x="74" y="54" width="232" height="24" rx="12" fill="${pal.blueFill}" stroke="${pal.blue}" stroke-width="1.2" stroke-dasharray="4,3"/>`);
       els.push(`<text x="190" y="69" font-family="ui-monospace,Consolas,monospace" font-size="9.5" font-weight="700" fill="${pal.blue}" text-anchor="middle">width ? — compile to observe</text>`);
       return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">${els.join('')}</svg>`;
@@ -299,14 +307,26 @@ export function renderHoverSvg({
     const cellW = tw / 16;
     const inY = 19, inH = 14;
 
+    const elemBytes = (pre && pre.elemBytes) || 4;
+    const effUtilTop = measuredUtil != null
+      ? Math.min(1, Math.max(0.0625, Number(measuredUtil)))
+      : (assumedStrideElems != null
+        ? computeAssumedMemoryUtil(stride, elemBytes, 64)
+        : (post && post.cacheUtil != null ? post.cacheUtil : 1));
+    const effStepBytes = assumedStrideElems != null ? (stride * elemBytes) : ((post && post.stepBytes) || stride * elemBytes);
     const topNote = dirty || !post
-      ? `PRE · ${pre.shape} · stride ${pre.strideBytes || stride * 4}B`
-      : (isGather
-        ? `AoS ${post.stepBytes || stride * 4}B · gather/perm x${bn.gatherScatterOps || 0} (baseline: 0)`
-        : (stride > 1
-          ? `stride ${post.stepBytes || stride * 4}B · cache waste (baseline: ${pre.elemBytes || 4}B)`
-          : (isVec ? `64B contiguous · ${lanes}/${idealLanes} ${isaLabel} (baseline: ${idealLanes}/${idealLanes})` : `scalar ${lanes}/${idealLanes} · ${Math.max(0, idealLanes - lanes)} lanes idle (baseline: ${idealLanes}/${idealLanes})`)));
-    els.push(`<text x="${lx}" y="12" font-family="ui-monospace,Consolas,monospace" font-size="8.8" font-weight="700" fill="${accent}">${escXml(topNote)}</text>`);
+      ? (assumedStrideElems != null
+        ? `PRE · stride ${effStepBytes}B · ${Math.round((1 - effUtilTop) * 100)}% line wasted (assumed s=${stride})`
+        : `PRE · ${pre.shape} · stride ${pre.strideBytes || stride * elemBytes}B`)
+      : (isGather && assumedStrideElems == null
+        ? `AoS ${effStepBytes}B · gather/perm x${bn.gatherScatterOps || 0} (baseline: 0)`
+        : (assumedStrideElems != null
+          ? `stride ${effStepBytes}B · ${Math.round((1 - effUtilTop) * 100)}% line wasted (assumed s=${stride})`
+          : (stride > 1
+            ? `stride ${effStepBytes}B · ${Math.round((1 - effUtilTop) * 100)}% line wasted (baseline: ${elemBytes}B)`
+            : (isVec ? `64B contiguous · ${lanes}/${idealLanes} ${isaLabel} (baseline: ${idealLanes}/${idealLanes})` : `scalar ${lanes}/${idealLanes} · ${Math.max(0, idealLanes - lanes)} lanes idle (baseline: ${idealLanes}/${idealLanes})`))));
+    const topFill = (assumedStrideElems != null && effUtilTop < 0.5) ? pal.orange : accent;
+    els.push(`<text x="${lx}" y="12" font-family="ui-monospace,Consolas,monospace" font-size="8.8" font-weight="700" fill="${topFill}">${escXml(topNote)}</text>`);
     els.push(`<text x="${lx - 5}" y="${inY + 10}" font-family="ui-monospace,Consolas,monospace" font-size="8.5" font-weight="700" fill="${pal.muted}" text-anchor="end">64B</text>`);
     els.push(`<rect x="${lx}" y="${inY}" width="${tw}" height="${inH}" rx="3" fill="${(stride > 1 || isGather) ? pal.orangeFill : pal.soft}" stroke="${(stride > 1 || isGather) ? pal.orange : pal.hair}" stroke-width="0.8"/>`);
 

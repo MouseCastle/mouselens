@@ -2183,4 +2183,55 @@ describe('mouselens v0.6.0 · Zero-Touch Runtime Stride, Provenance, What-If & H
     assert.equal(kOv.entries[0].critical, true);
     assert.match(kOv.entries[0].tag, /non-contiguous view -> \.contiguous\(\) copy/);
   });
+
+  it('v0.6.1 micro-hardening: predicated PTX taint + shl 2 guard, comma-separated CUDA aliases, and synced What-If top banner & PRE preview', () => {
+    // 1. Predicated PTX (`@%p1 ld.global`, `@!%p2 mad.lo`) + `shl.b32 ..., 2` sizeof(float) byte scaling
+    const predPtx = [
+      '.file 1 "pred_rt.cu"',
+      '.visible .entry guarded_rt(.param .u64 p_in, .param .u32 p_s) {',
+      '  .loc 1 4 1',
+      '  ld.param.u64 %rd1, [p_in];',
+      '  ld.param.u32 %r_s, [p_s];',
+      '  mov.u32 %r_tx, %tid.x;',
+      '  @!%p2 mad.lo.s32 %r_tid, %ctaid.x, %ntid.x, %r_tx;',
+      '  @%p1 mul.lo.s32 %r_idx, %r_tid, %r_s;',
+      '  @%p1 shl.b32 %r_off, %r_idx, 2;',
+      '  @%p1 cvt.s64.s32 %rd2, %r_off;',
+      '  @%p1 add.s64 %rd3, %rd1, %rd2;',
+      '  @%p1 ld.global.f32 %f1, [%rd3];',
+      '}'
+    ].join('\n');
+    const predBlocks = parsePtxEntries(predPtx, 'pred_rt.cu');
+    const blk = predBlocks.get('guarded_rt');
+    assert.equal(blk.ptxParametricStride, true, 'Predicated @%p1 ld.global must preserve ptxParametricStride');
+    assert.equal(blk.ptxStrideElems, 1, 'shl.b32 ..., 2 (sizeof(float)) must NOT be misreported as 4-element stride');
+
+    // 2. Comma-separated CUDA thread alias declarations
+    const commaCu = [
+      '__global__ void transpose_comma(const float* in, float* out, int N) {',
+      '  int tx = threadIdx.x, ty = threadIdx.y;',
+      '  const int gx = blockIdx.x * 32 + tx, gy = blockIdx.y * 32 + ty;',
+      '  out[gy * N + gx] = in[gx * N + gy];',
+      '}'
+    ].join('\n');
+    const commaPre = analyzePre(commaCu, { fileName: 'comma.cu' });
+    assert.equal(commaPre.loops.length, 1);
+    assert.equal(commaPre.loops[0].preCompile.runtimeStrideKind, 'definite-strided');
+    assert.equal(commaPre.loops[0].preCompile.strideSymbol, 'N');
+    assert.ok(commaPre.loops[0].phases.some(p => /uncoalesced s=N/.test(p.label) && p.warn === true));
+
+    // 3. Synced CPU top banner text + PRE What-If preview
+    const cpuPre = { shape: 'map', dims: 1, strideElems: 1, strideBytes: 4, elemBytes: 4, runtimeStrideKind: 'parametric-stride', strideSymbol: 'step' };
+    const cpuPost = { lanes: 1, regBits: 32, cacheUtil: 1.0, strideElems: 1, stepBytes: 4, bottleneck: { primary: 'mem-bw', arithIntensity: 0.25 } };
+    const postSvgS8 = renderHoverSvg({ pre: cpuPre, post: cpuPost, hardware: TARGET_PROFILES['cpu-x86-avx2'], assumedStrideElems: 8 });
+    assert.match(postSvgS8, /stride 32B · 88% line wasted \(assumed s=8\)/);
+    assert.match(postSvgS8, /12\.5% \(s8\)/);
+
+    const preSvgS8 = renderHoverSvg({ pre: cpuPre, post: null, dirty: true, assumedStrideElems: 8 });
+    assert.match(preSvgS8, /PRE · stride 32B · 88% line wasted \(assumed s=8\)/);
+
+    const gpuPre = { shape: 'gpu-map', dims: 1, strideElems: 1, strideBytes: 4, elemBytes: 4, runtimeStrideKind: 'parametric-stride', strideSymbol: 's' };
+    const gpuPreS8 = renderHoverSvg({ pre: gpuPre, post: null, dirty: true, targetKind: 'gpu', assumedStrideElems: 8 });
+    assert.match(gpuPreS8, /PRE · stride 32B · 88% wasted \(assumed s=8\)/);
+  });
 });

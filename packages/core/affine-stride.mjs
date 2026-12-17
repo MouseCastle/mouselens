@@ -216,25 +216,54 @@ function parseNumeric(s) {
   return m ? parseInt(m[1], 10) : NaN;
 }
 
+function splitTopLevelCommas(text) {
+  const parts = [];
+  let start = 0;
+  let dParen = 0;
+  let dBrack = 0;
+  let dBrace = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '(') dParen++;
+    else if (ch === ')') dParen = Math.max(0, dParen - 1);
+    else if (ch === '[') dBrack++;
+    else if (ch === ']') dBrack = Math.max(0, dBrack - 1);
+    else if (ch === '{') dBrace++;
+    else if (ch === '}') dBrace = Math.max(0, dBrace - 1);
+    else if (ch === ',' && dParen === 0 && dBrack === 0 && dBrace === 0) {
+      parts.push(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(text.slice(start));
+  return parts;
+}
+
 /**
  * Discovers CUDA lane-varying (`threadIdx.x` / `tid`) and warp-uniform (`threadIdx.y`, `blockIdx.*`)
- * variable aliases declared in a kernel/device function body.
+ * variable aliases declared in a kernel/device function body (including comma-separated declarators
+ * such as `int tx = threadIdx.x, ty = threadIdx.y;`).
  */
 export function collectCudaThreadAliases(code) {
   const laneVars = new Set(['threadIdx.x']);
   const uniformVars = new Set(['threadIdx.y', 'threadIdx.z', 'blockIdx.x', 'blockIdx.y', 'blockIdx.z']);
 
-  // Single linear pass over declaration lines: `[const] [type] name = rhs;`
-  const declRe = /\b(?:const\s+)?(?:unsigned\s+|signed\s+)?(?:int|size_t|uint32_t|int32_t|int64_t|uint64_t|long|auto)\s+([A-Za-z_]\w*)\s*=\s*([^;\n]+)/g;
+  // Single linear pass over declaration statements: `[const] [type] a = ..., b = ...;`
+  const stmtRe = /\b(?:const\s+)?(?:unsigned\s+|signed\s+)?(?:int|size_t|uint32_t|int32_t|int64_t|uint64_t|long|auto)\s+([^;\n{}]+);/g;
   let m;
-  while ((m = declRe.exec(code)) !== null) {
-    const varName = m[1];
-    const rhs = m[2];
-    const ids = extractIdentifiers(rhs);
-    if (ids.some(id => laneVars.has(id))) {
-      laneVars.add(varName);
-    } else if (ids.some(id => uniformVars.has(id))) {
-      uniformVars.add(varName);
+  while ((m = stmtRe.exec(code)) !== null) {
+    const decls = splitTopLevelCommas(m[1]);
+    for (const decl of decls) {
+      const dm = decl.trim().match(/^([A-Za-z_]\w*)\s*=\s*(.+)$/);
+      if (!dm) continue;
+      const varName = dm[1];
+      const rhs = dm[2];
+      const ids = extractIdentifiers(rhs);
+      if (ids.some(id => laneVars.has(id))) {
+        laneVars.add(varName);
+      } else if (ids.some(id => uniformVars.has(id))) {
+        uniformVars.add(varName);
+      }
     }
   }
   return { laneVars, uniformVars };
