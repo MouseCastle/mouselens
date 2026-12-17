@@ -2792,4 +2792,90 @@ describe('mouselens v0.8.0 · Compute-Loop Prioritization, Calm Retention-Copy, 
     assert.equal(eSilu.nonContiguousView, true);
     assert.equal(eSilu.critical, true);
   });
+
+  it('v0.8.2 structural inversion: arbitrary user calls classify as compute without whitelists, zero third-party tokens in pre-ast.mjs code, and whitelist-free Kineto compute detection', () => {
+    // (a) Arbitrary user/domain function calls -> compute; std::move / cast / memcpy / plain push_back -> data-copy
+    const invCpp = [
+      'void user_transform(float* __restrict out, const float* __restrict in, int n) {',
+      '  for (int i = 0; i < n; ++i) out[i] = arbitrary_user_fn(in[i]);',
+      '}',
+      'void push_transform(std::vector<float>& out, const float* in, int n) {',
+      '  for (int i = 0; i < n; ++i) out.emplace_back(domain_quantize(in[i]));',
+      '}',
+      'void move_and_cast_copy(float* __restrict dst, const float* __restrict src, int n) {',
+      '  for (int i = 0; i < n; ++i) dst[i] = static_cast<float>(std::move(src[i]));',
+      '}',
+      'void memcpy_pitched_rows(float* __restrict dst, const float* __restrict src, int H, int W, int pitch) {',
+      '  for (int r = 0; r < H; ++r) memcpy(dst + r * W, src + r * pitch, W * sizeof(float));',
+      '}',
+      'void push_pure_copy(std::vector<float>& out, const float* in, int n) {',
+      '  for (int i = 0; i < n; ++i) out.push_back(std::forward<float>(in[i]));',
+      '}',
+      'void generic_obs_log(const float* buf, int n) {',
+      '  for (int i = 0; i < n; ++i) mylog::info("%f", buf[i]);',
+      '}'
+    ].join('\n');
+    const invPre = analyzePre(invCpp, { fileName: 'inversion.cpp' });
+    const lUser = invPre.loops.find(l => l.fnName === 'user_transform');
+    const lPushComp = invPre.loops.find(l => l.fnName === 'push_transform');
+    const lMoveCast = invPre.loops.find(l => l.fnName === 'move_and_cast_copy');
+    const lMemcpy = invPre.loops.find(l => l.fnName === 'memcpy_pitched_rows');
+    const lPushCopy = invPre.loops.find(l => l.fnName === 'push_pure_copy');
+    const lObsLog = invPre.loops.find(l => l.fnName === 'generic_obs_log');
+
+    assert.equal(lUser.preCompile.loopRole, 'compute');
+    assert.equal(lUser.preCompile.isPureCopy, false);
+    assert.ok(lUser.preCompile.flopsPerIter >= 1);
+    assert.equal(lPushComp.preCompile.loopRole, 'compute');
+    assert.equal(lMoveCast.preCompile.loopRole, 'data-copy');
+    assert.equal(lMoveCast.preCompile.isPureCopy, true);
+    assert.equal(lMemcpy.preCompile.loopRole, 'data-copy');
+    assert.equal(lPushCopy.preCompile.loopRole, 'data-copy');
+    assert.equal(lObsLog.preCompile.loopRole, 'observability-guarded');
+
+    // Generic library-agnostic CUDA *_HOST_DEVICE macro detection
+    const customDeviceCu = [
+      'MYLIB_HOST_DEVICE void helper_scale(float* out, const float* in, int n) {',
+      '  int tid = threadIdx.x;',
+      '  if (tid < n) out[tid] = custom_dev_fn(in[tid]);',
+      '}'
+    ].join('\n');
+    const devPre = analyzePre(customDeviceCu, { fileName: 'custom_dev.cuh' });
+    assert.equal(devPre.loops.length, 1);
+    assert.equal(devPre.loops[0].cudaRole, 'device');
+    assert.equal(devPre.loops[0].preCompile.loopRole, 'compute');
+
+    // (b) pre-ast.mjs executable code (excluding comments) must contain ZERO third-party library tokens
+    const preAstRaw = fs.readFileSync(path.join(ROOT, 'packages/core/pre-ast.mjs'), 'utf8');
+    const preAstCodeOnly = preAstRaw
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/(^|[^:\\])\/\/[^\n]*/g, '$1');
+    assert.doesNotMatch(preAstCodeOnly, /\b(?:spdlog|GGML_|TORCH_|C10_)/, 'pre-ast.mjs code must contain zero third-party identifiers');
+    assert.doesNotMatch(preAstCodeOnly, /\bPAYLOAD_MATH_FN_RE\b/, 'pre-ast.mjs must not rely on PAYLOAD_MATH_FN_RE whitelist');
+
+    // (c) Kineto structural inversion: unlisted custom op with non-contiguous strides + GPU kernel vs pure view+clone retention
+    const kinetoCustom = {
+      traceEvents: [
+        { ph: 'X', cat: 'python_function', name: '/app/custom.py(12): snapshot_view', ts: 0, dur: 60, tid: 1 },
+        { ph: 'X', cat: 'cpu_op', name: 'aten::transpose', ts: 5, dur: 15, tid: 1, args: { 'Input Strides': [[1, 64]] } },
+        { ph: 'X', cat: 'cpu_op', name: 'aten::clone', ts: 25, dur: 30, tid: 1, args: {} },
+        { ph: 'X', cat: 'python_function', name: '/app/custom.py(50): run_fused', ts: 100, dur: 600, tid: 1 },
+        { ph: 'X', cat: 'cpu_op', name: 'my_ext::fused_rope_attn', ts: 110, dur: 500, tid: 1, args: { 'Input Strides': [[1, 128]], correlation: 77 } },
+        { ph: 'X', cat: 'cuda_runtime', name: 'cudaLaunchKernel', ts: 150, dur: 40, tid: 1, args: { correlation: 77 } },
+        { ph: 'X', cat: 'kernel', name: 'fused_rope_attn_kernel', ts: 200, dur: 800, tid: 2, args: { correlation: 77, grid: [64, 1, 1], block: [256, 1, 1] } }
+      ]
+    };
+    const kCustomOv = importProfilerReport(kinetoCustom, { filePath: 'kineto_custom.json' });
+    const eViewSnap = kCustomOv.entries.find(e => e.line === 12);
+    const eFused = kCustomOv.entries.find(e => e.line === 50);
+    assert.ok(eViewSnap, 'Expected pure view+clone retention entry');
+    assert.equal(eViewSnap.retentionCopy, true);
+    assert.equal(eViewSnap.critical, false);
+    assert.doesNotMatch(eViewSnap.tag, /non-contiguous view/);
+
+    assert.ok(eFused, 'Expected custom op non-contiguous entry without any compute-op whitelist');
+    assert.equal(eFused.nonContiguousView, true);
+    assert.equal(eFused.critical, true);
+    assert.match(eFused.tag, /non-contiguous view -> \.contiguous\(\) copy/);
+  });
 });

@@ -327,9 +327,31 @@ function stripBalancedBrackets(code) {
   return parts.join('');
 }
 
-const OBS_IO_RE = /\b(?:printf|fprintf|snprintf|puts|fwrite|spdlog::\w+|std::cout|std::cerr|LOG_[A-Z_]+)\b/;
+const OBS_IO_RE = /(?:\b(?:printf|fprintf|vprintf|snprintf|puts|fputs|fwrite|perror|std::cout|std::cerr|std::clog|std::println)\b|\b[A-Za-z_]\w*::(?:trace|debug|info|warn|error|fatal)\s*\(|\b(?:[A-Z][A-Z0-9_]*_(?:LOG|TRACE|ASSERT|CHECK)\w*|(?:LOG|TRACE|ASSERT|CHECK)_[A-Z0-9_]+)\b)/;
 const OBS_GUARD_COND_RE = /(?:(?:^|[^A-Za-z0-9_])(?:[A-Za-z0-9_]*_)?(?:step|iter|frame|tick|epoch|batch|cnt|count|idx|seq|sample|call|id)\w*\s*(?:%\s*(?:\d+|[A-Za-z_]\w*)|&\s*(?:0x[0-9a-fA-F]+|\d+|[A-Za-z_]\w*))\s*\)?\s*==\s*0|\b(?:debug|dump|trace|logger|logging|log_(?:level|enabled|every|interval|file|dir|path|msg|out|stats|debug|info|warn|err|trace|dump|frame)|(?:enable|should|do|is|use)_log\w*|save_frame|record|verbose|unlikely|__builtin_expect|diag|snapshot|audit)\w*\b|\blog\b(?!\s*\())/i;
-const PAYLOAD_MATH_FN_RE = /\b(?:fma|fmaf|sqrt|sqrtf|rsqrt|rsqrtf|cbrt|cbrtf|exp|expf|exp2|exp2f|__expf|log|logf|log2|log2f|log10|log10f|log1p|log1pf|erf|erff|erfc|erfcf|sin|sinf|cos|cosf|tan|tanf|tanh|tanhf|sinh|sinhf|cosh|coshf|atan|atanf|atan2|atan2f|pow|powf|floor|floorf|ceil|ceilf|round|roundf|trunc|truncf|fabs|fabsf|abs|min|max|fmin|fminf|fmax|fmaxf|clamp|__fmaf|__half2float|__float2half|__bfloat162float|__float2bfloat16|__shfl_\w+|__dp4a)\s*\(/;
+
+const CPP_NON_CALL_KEYWORDS = new Set([
+  'if', 'for', 'while', 'switch', 'catch', 'return', 'sizeof', 'alignof',
+  'decltype', 'typeof', 'noexcept', 'static_assert', 'defined',
+  'static_cast', 'reinterpret_cast', 'const_cast', 'dynamic_cast'
+]);
+const CALL_SITE_RE = /\b([A-Za-z_]\w*)(?:\s*<[^>()]*>)?\s*\(/g;
+const STD_MEM_COPY_CALL_RE = /^(?:std::)?(?:memcpy|memmove|memset|bzero|copy|copy_n|fill|fill_n)\s*\(/;
+const STD_CONTAINER_PUSH_RE = /^[A-Za-z_]\w*(?:\[\]|(?:\.|->)[A-Za-z_]\w*)*(?:\.|->)(?:push_back|emplace_back)\s*\(/;
+
+function stripOwnershipWrappers(str) {
+  return str.replace(/\bstd::(?:move|forward(?:\s*<[^>()]*>)?|addressof)\s*(?=\()/g, '');
+}
+
+function hasAnyFunctionCall(str) {
+  if (!str || !str.includes('(')) return false;
+  CALL_SITE_RE.lastIndex = 0;
+  let m;
+  while ((m = CALL_SITE_RE.exec(str)) !== null) {
+    if (!CPP_NON_CALL_KEYWORDS.has(m[1])) return true;
+  }
+  return false;
+}
 
 /**
  * Replaces unary pointer-offset dereferences (`*(dst + r * W + c)`, `*src++`) with `__DEREF__`
@@ -353,7 +375,7 @@ function stripPointerDerefs(stmt) {
         if (stmt[j] === '(') {
           const close = findMatchingParen(stmt, j);
           const inner = stmt.slice(j + 1, close);
-          if (!PAYLOAD_MATH_FN_RE.test(inner) && !/\d+\.\d|\d[eE][+-]?\d|\b\d+[fFdD]\b/.test(inner)) {
+          if (!hasAnyFunctionCall(inner) && !/\d+\.\d|\d[eE][+-]?\d|\b\d+[fFdD]\b/.test(inner)) {
             if (i > segStart) parts.push(stmt.slice(segStart, i));
             parts.push('__DEREF__');
             segStart = close + 1;
@@ -382,7 +404,8 @@ function stripPointerDerefs(stmt) {
 }
 
 /**
- * Separates payload arithmetic/reductions/atomics from subscript & pointer-offset address math.
+ * Separates payload arithmetic/reductions/atomics/calls from pure data movement using a closed
+ * structural definition of `data-copy` (no open-ended math-function whitelist).
  */
 function classifyLoopPayload(bodyCode, { hasAtomics = false, isCuda = false } = {}) {
   const hasObservabilityIo = OBS_IO_RE.test(bodyCode);
@@ -408,21 +431,23 @@ function classifyLoopPayload(bodyCode, { hasAtomics = false, isCuda = false } = 
     if (isCuda && /\b(?:threadIdx|blockIdx|blockDim|gridDim)\.[xyz]\b/.test(rawStmt) && !/\[\]/.test(rawStmt)) continue;
     // Skip pointer-offset address setup lines (`const float* row = frame + r * pitch`)
     if (/^(?:const\s+)?(?:[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*\s*)+\*\s*(?:__restrict__?|restrict)?\s*[A-Za-z_]\w*\s*=/.test(rawStmt)) continue;
-    // Skip pure integer index calculation declarations (`int idx = r * W + c`, `uint64_t off = ...`) when not touching arrays
-    if (/^(?:const\s+)?(?:unsigned\s+|signed\s+)?(?:long\s+long|int|size_t|ptrdiff_t|ssize_t|int\d*_t|uint\d*_t|long|short)\s+[A-Za-z_]\w*\s*=/.test(rawStmt) && !/\[\]/.test(rawStmt)) continue;
-    // Skip `auto` index-temporary declarations (`auto idx = r * pitch + c;`) when free of float/math payload ops and used for indexing
+    // Skip pure integer index calculation declarations (`int idx = r * W + c`, `uint64_t off = ...`) when not touching arrays or calling functions
+    if (/^(?:const\s+)?(?:unsigned\s+|signed\s+)?(?:long\s+long|int|size_t|ptrdiff_t|ssize_t|int\d*_t|uint\d*_t|long|short)\s+[A-Za-z_]\w*\s*=/.test(rawStmt) && !/\[\]/.test(rawStmt) && !hasAnyFunctionCall(stripOwnershipWrappers(rawStmt))) continue;
+    // Skip `auto` index-temporary declarations (`auto idx = r * pitch + c;`) when free of calls/float literals and used for indexing
     const autoIdxM = rawStmt.match(/^(?:const\s+)?auto\s+([A-Za-z_]\w*)\s*=/);
-    if (autoIdxM && !/\[\]/.test(rawStmt) && !PAYLOAD_MATH_FN_RE.test(rawStmt) && !/\d+\.\d|\d[eE][+-]?\d|\b\d+[fFdD]\b/.test(rawStmt)) {
+    if (autoIdxM && !/\[\]/.test(rawStmt) && !hasAnyFunctionCall(stripOwnershipWrappers(rawStmt)) && !/\d+\.\d|\d[eE][+-]?\d|\b\d+[fFdD]\b/.test(rawStmt)) {
       const vName = autoIdxM[1];
       const looksLikeIdx = /^(?:idx|index|off|offset|pos|row|col|slot|base|stride|pitch|len|cnt|count|addr|ptr|dst|src|elem|byte|i|j|k|r|c)(?:_|\d|$)/i.test(vName);
       const usedInAddr = new RegExp(`(?:\\[[^\\]]*\\b${vName}\\b[^\\]]*\\]|[+-]\\s*${vName}\\b)`).test(bodyCode);
       if (looksLikeIdx || usedInAddr) continue;
     }
 
-    // Strip C/C++ casts (`reinterpret_cast<const float4*>`, `static_cast<...>`, `(const float*)`)
+    // Strip C/C++ casts (`reinterpret_cast<...>`, `static_cast<...>`, C-style casts) and ownership wrappers (`std::move`, `std::forward`, `std::addressof`)
     let s = rawStmt
       .replace(/\b(?:reinterpret_cast|static_cast|const_cast|dynamic_cast)\s*<[^>]+>/g, ' ')
-      .replace(/\(\s*(?:const\s+)?(?:unsigned\s+|signed\s+)?(?:float|double|int|char|short|long|void|half|__half|__nv_bfloat16|uint\d+_t|int\d+_t|size_t|float4|int4|uint4|half2)\s*\*?\s*\)/g, ' ');
+      .replace(/\(\s*(?:const\s+|volatile\s+)?(?:unsigned\s+|signed\s+)?(?:float|double|int|char|short|long|void|half|__half|__nv_bfloat16|uint\d+_t|int\d+_t|size_t|ptrdiff_t|float4|int4|uint4|half2)\s*\*?\s*\)/g, ' ')
+      .replace(/\(\s*(?:const\s+|volatile\s+)?(?:unsigned\s+|signed\s+)?[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*\s*(?:\*+\s*)+\)/g, ' ');
+    s = stripOwnershipWrappers(s).trim();
 
     // Remove leading `if (...)` condition prefix if inline (`if (idx < n) dst[] = src[]`)
     if (/^if\s*\(/.test(s)) {
@@ -436,16 +461,34 @@ function classifyLoopPayload(bodyCode, { hasAtomics = false, isCuda = false } = 
     // Normalize pointer-offset dereferences (`*(dst + r * W + c) = *(src + r * pitch + c)`, `*dst++ = *src++`)
     s = stripPointerDerefs(s);
 
-    if (/\b(?:memcpy|memmove|memset|std::copy|std::copy_n|std::fill|push_back|emplace_back)\s*\(/.test(s)) {
+    // Closed standard C/C++ memory-copy / fill primitives (`memcpy`, `memmove`, `memset`, `bzero`, `std::copy*`, `std::fill*`)
+    if (STD_MEM_COPY_CALL_RE.test(s)) {
+      const open = s.indexOf('(');
+      const close = findMatchingParen(s, open);
+      const args = s.slice(open + 1, close);
+      const trailing = s.slice(close + 1).trim();
       hasCopyOrMove = true;
-      // Check if argument inside push_back/emplace_back has arithmetic (skip pure copy if it does)
-      if (!PAYLOAD_MATH_FN_RE.test(s) && !/[+\-*\/%&|^]/.test(s.replace(/->|--|\+\+/g, ''))) {
+      if (!trailing && !hasAnyFunctionCall(args)) {
         continue;
       }
     }
 
-    if (PAYLOAD_MATH_FN_RE.test(s)) {
-      flops += 2;
+    // Closed C++ container append primitives (`.push_back(x)`, `.emplace_back(x)` with call-free & operator-free argument)
+    if (STD_CONTAINER_PUSH_RE.test(s)) {
+      const open = s.indexOf('(');
+      const close = findMatchingParen(s, open);
+      const args = s.slice(open + 1, close).replace(/->|--|\+\+/g, ' ');
+      const trailing = s.slice(close + 1).trim();
+      hasCopyOrMove = true;
+      const argHasBinOp = /[*\/%&|^]|(?:[A-Za-z0-9_)\]]\s*[+-]\s*[A-Za-z0-9_(])|\?[^:]+:/.test(args);
+      if (!trailing && !hasAnyFunctionCall(args) && !argHasBinOp) {
+        continue;
+      }
+    }
+
+    // Any remaining function/method call is structurally compute (never assumed to be a 0-FLOP copy)
+    if (hasAnyFunctionCall(s)) {
+      flops += 1;
       continue;
     }
 
@@ -904,9 +947,9 @@ function scanBraceBalancedFunctions(cleanSrc, rawSrc, lineStarts, { cudaOnly = f
       continue;
     }
 
-    // Check CUDA qualifiers
+    // Check CUDA qualifiers (standard `__device__` or generic uppercase `*_HOST_DEVICE` / `*_DEVICE` macro)
     const isGlobal = /\b__global__\b/.test(headerPrefix);
-    const isDevice = !isGlobal && /\b(?:__device__|C10_HOST_DEVICE|GGML_CUDA_DEVICE)\b/.test(headerPrefix);
+    const isDevice = !isGlobal && /(?:\b__device__\b|\b[A-Z][A-Z0-9_]*_(?:HOST_DEVICE|DEVICE)\b)/.test(headerPrefix);
 
     const closeBrace = findMatchingBrace(cleanSrc, openBrace);
 

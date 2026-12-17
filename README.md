@@ -10,7 +10,7 @@
 
 > Live walkthrough across C++17, CUDA FP16, and Python — inspecting prebuilt CMake `.o` / `cuobjdump` artifacts in `<50ms`, interchanging a 2D col-strided loop to unit-stride AVX2 (`1× → 8×`, `13% → 100%` cache, `✓ contract-safe` with `Git HEAD` ghost markers) while honoring `// mouselens: intentional` contracts (`ℹ`), padding a 2D CUDA shared tile (`[32][32] → [32][33]`) in 1 click, toggling `0ms` runtime-stride (`s=8`) & `64KB` dynamic-SMEM occupancy What-Ifs (`100% → 17%`), and surfacing PyTorch Kineto hidden `.contiguous()` copies & `.item()` stream syncs.
 
-## Key Capabilities (v0.8.1)
+## Key Capabilities (v0.8.2)
 - **Compute-First Signal, Calm Retention-Copy Mode & Compiler `memcpy` Idioms**: Mechanically separates `compute` loops from pure `data-copy` frame-archiving loops (`isPureCopy`, 0 FLOPs → calm `ℹ [copy/stage]` with zero layout-breaking warnings unless proven `>= 15%` hot) and `observability-guarded` debug/logging sinks (`#ifndef NDEBUG`, `id % 60 == 0` → hidden outside cursor, `+250` compute-first `smart` density ranking). Recognizes compiler-lowered `call memcpy`/`memset` / `rep movs*` as `✓ libc memcpy · [mem-bw]` instead of false `⚠ 1× · NOVEC`.
 - **Zero-Touch Runtime Stride, Loop-Versioning Guard & 0ms What-If Simulators**: Linear affine subscript analyzer (`affine-stride.mjs`, `<0.3ms`) + PTX `%tid.x × %param` provenance distinguishes `coalesced`, `definite-strided`, `parametric-stride`, `indirect-gather`, and `float4` pitch alignment. DWARF basic-block analysis catches dual-loop compiler versioning ("fake vectorization" `[guarded: N≥32 · alias]` + `Hint [runtime-fallback]`). Micro-Scope provides instant client-side **What-If Stride (`s=1` / `s=8` / `Scatter`)** and **Dyn SMEM (`0KB` / `32KB` / `64KB` / `96KB`)** occupancy toggles with zero recompilation.
 - **Production C++/CUDA Readiness (`pre-ast.mjs` + Template Matrix + `.cuh` `__device__` Projection)**: Brace-balanced `#ifdef`-safe scanner (`~27ms` on 12k LoC) handles arbitrary return types (`at::Tensor`, `ggml_tensor*`, `absl::StatusOr<...>`), constructors, `operator()`, export macros, `while` loops, `__global__` & `__device__` CUDA functions, `extern __shared__` & padded symbolic tiles, data-dependent divergence (excluding tail guards), and global atomics (`Hint [atomic-contention]`). Multi-template CUDA instantiations are ranked worst-first (`Specs:` table in Hover), while multi-caller `.cuh` `__device__` PTX `.loc` projection flags `fp64-trap`, `scalarized-load`, and exact `spillLines`.
@@ -57,7 +57,7 @@ mouselens/
 ## Quick Start
 
 ```bash
-# Run full test suite (66 tests: PRE AST, loopRole/memcpy idioms, affine runtime-stride, loop-versioning, Dyn-SMEM What-If, divergence/atomics, PTX provenance, MSVC, Clang/GCC, CUDA nvcc, template matrix, .cuh __device__, fast-path/cache, llama.cpp hardening, density gating, contract guardrails, profilers, VSIX)
+# Run full test suite (67 tests: PRE AST, loopRole/memcpy idioms, affine runtime-stride, loop-versioning, Dyn-SMEM What-If, divergence/atomics, PTX provenance, MSVC, Clang/GCC, CUDA nvcc, template matrix, .cuh __device__, fast-path/cache, llama.cpp hardening, density gating, contract guardrails, profilers, VSIX)
 npm test
 
 # Inspect CPU or CUDA kernels from the CLI
@@ -81,7 +81,7 @@ npm run serve:cuda
 npm run package:vsix
 
 # Install into your local VS Code
-code --install-extension dist/mouselens-vscode-0.8.1.vsix
+code --install-extension dist/mouselens-vscode-0.8.2.vsix
 ```
 
 - **Shortcuts & Commands**:

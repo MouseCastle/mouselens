@@ -587,7 +587,8 @@ function parsePythonFrameName(name = '') {
   return { file: m[1].trim(), line: parseInt(m[2], 10), func: m[3].trim() };
 }
 
-const KINETO_COMPUTE_OP_RE = /\b(?:aten::linear|aten::mm|aten::addmm|aten::bmm|aten::matmul|aten::conv\w*|aten::scaled_dot_product_attention|aten::(?:native_)?layer_norm|aten::rms_norm|aten::group_norm|aten::batch_norm|aten::_*log_softmax\w*|aten::_*softmax\w*|aten::gelu|aten::silu|aten::add_?|aten::mul_?|aten::div_?|aten::sub_?|aten::einsum)\b/i;
+// Closed set of pure copy/view/transfer primitives (never treated as compute ops in Kineto structural inversion)
+const KINETO_PURE_COPY_VIEW_OP_RE = /^(?:[a-z_]\w*::)?(?:copy_|clone|to|_to_copy|contiguous|view|reshape|slice|select|transpose|permute|expand|as_strided|detach|alias|squeeze|unsqueeze|narrow)(?:\.|$)/i;
 
 function hasNonContiguousInputStrides(args) {
   if (!args || typeof args !== 'object') return false;
@@ -661,14 +662,17 @@ export function parseKinetoTrace(jsonText, { criticalThresholdPct = 5.0 } = {}) 
       const isSync = /synchronize|streamwait|device_sync/i.test(name);
       if (corrId) runtimeByCorr.set(corrId, { tid, ts, dur, name, isSync });
       if (cat.includes('cpu_op')) {
+        const trimmedName = name.trim();
         cpuOps.push({
           tid,
           ts,
+          end: ts + dur,
           dur,
-          name,
-          isComputeOp: KINETO_COMPUTE_OP_RE.test(name),
-          isContigCopy: /\b(?:aten::contiguous|aten::_to_copy)\b/i.test(name),
-          isCloneOp: /\baten::clone\b/i.test(name),
+          name: trimmedName,
+          corrId,
+          isPureCopyOrView: KINETO_PURE_COPY_VIEW_OP_RE.test(trimmedName),
+          isContigCopy: /\b(?:[a-z_]\w*::)?(?:contiguous|_to_copy)\b/i.test(trimmedName),
+          isCloneOp: /\b(?:[a-z_]\w*::)?clone\b/i.test(trimmedName),
           nonContiguousInput: hasNonContiguousInputStrides(ev.args)
         });
       }
@@ -720,6 +724,7 @@ export function parseKinetoTrace(jsonText, { criticalThresholdPct = 5.0 } = {}) 
         contigCopyUs: 0,
         cloneUs: 0,
         hasComputeOp: false,
+        hasNonCopyOp: false,
         nonContiguousInput: false,
         gridBlocks: null,
         blockThreads: null,
@@ -732,10 +737,15 @@ export function parseKinetoTrace(jsonText, { criticalThresholdPct = 5.0 } = {}) 
 
   // Attribute GPU kernels back via correlation -> runtime event -> enclosing python_function
   let totalGpuUs = 0;
+  const gpuKernelCorrIds = new Set();
+  const kernelLaunchSpansByTid = new Map();
   for (const k of gpuKernels) {
     totalGpuUs += k.dur;
+    if (k.corrId) gpuKernelCorrIds.add(k.corrId);
     const rt = k.corrId ? runtimeByCorr.get(k.corrId) : null;
     if (!rt) continue;
+    if (!kernelLaunchSpansByTid.has(rt.tid)) kernelLaunchSpansByTid.set(rt.tid, []);
+    kernelLaunchSpansByTid.get(rt.tid).push({ ts: rt.ts, end: rt.ts + rt.dur });
     const frame = findEnclosingPyFrame(rt.tid, rt.ts);
     if (frame) {
       const rec = touch(frame);
@@ -752,18 +762,38 @@ export function parseKinetoTrace(jsonText, { criticalThresholdPct = 5.0 } = {}) 
     }
   }
 
-  // Attribute `cpu_op` compute ops, non-contiguous strides, hidden `aten::contiguous`, and standalone `aten::clone`
+  // Index `contiguous` / `_to_copy` spans by thread to detect child contiguous copies triggered inside any compute op
+  const contigSpansByTid = new Map();
+  for (const op of cpuOps) {
+    if (!op.isContigCopy) continue;
+    if (!contigSpansByTid.has(op.tid)) contigSpansByTid.set(op.tid, []);
+    contigSpansByTid.get(op.tid).push({ ts: op.ts, end: op.end });
+  }
+
+  // Closed structural `cpu_op` attribution (no op-name whitelist):
+  // any op outside KINETO_PURE_COPY_VIEW_OP_RE that launches a correlated GPU kernel, triggers a child
+  // contiguous copy, or consumes non-contiguous Input Strides is structurally a compute op.
   let totalCpuOpUs = 0;
   for (const op of cpuOps) {
     totalCpuOpUs += op.dur;
-    if (!op.isComputeOp && !op.isContigCopy && !op.isCloneOp && !op.nonContiguousInput) continue;
+    const kSpans = kernelLaunchSpansByTid.get(op.tid);
+    const launchesGpuKernel = Boolean(
+      (op.corrId && gpuKernelCorrIds.has(op.corrId)) ||
+      (kSpans && kSpans.some(ks => ks.ts >= op.ts && ks.ts <= op.end))
+    );
+    const cSpans = contigSpansByTid.get(op.tid);
+    const hasChildContigCopy = Boolean(cSpans && cSpans.some(cs => cs.ts >= op.ts && cs.ts <= op.end && (cs.ts !== op.ts || cs.end !== op.end)));
+    const isStructuralCompute = !op.isPureCopyOrView && (launchesGpuKernel || hasChildContigCopy || op.nonContiguousInput);
+
+    if (!isStructuralCompute && op.isPureCopyOrView && !op.isContigCopy && !op.isCloneOp) continue;
     const frame = findEnclosingPyFrame(op.tid, op.ts);
     if (!frame) continue;
     const rec = touch(frame);
-    if (op.isComputeOp) rec.hasComputeOp = true;
+    if (!op.isPureCopyOrView) rec.hasNonCopyOp = true;
+    if (isStructuralCompute) rec.hasComputeOp = true;
     if (op.isContigCopy) rec.contigCopyUs += op.dur;
     if (op.isCloneOp) rec.cloneUs += op.dur;
-    if (op.nonContiguousInput) rec.nonContiguousInput = true;
+    if (!op.isPureCopyOrView && op.nonContiguousInput) rec.nonContiguousInput = true;
   }
 
   // Attribute sync calls and CPU frame durations
@@ -787,8 +817,9 @@ export function parseKinetoTrace(jsonText, { criticalThresholdPct = 5.0 } = {}) 
   const entries = [];
   for (const rec of byLoc.values()) {
     const contigPct = (rec.contigCopyUs / contigDenom) * 100;
-    const flagNonContig = Boolean(rec.hasComputeOp && (rec.nonContiguousInput || contigPct >= 5.0));
-    const flagRetentionCopy = Boolean(!rec.hasComputeOp && (rec.cloneUs > 0 || (rec.contigCopyUs > 0 && !rec.nonContiguousInput)));
+    const hasCompute = Boolean(rec.hasComputeOp || (rec.hasNonCopyOp && (rec.gpuUs > 0 || rec.contigCopyUs > 0)));
+    const flagNonContig = Boolean(hasCompute && (rec.nonContiguousInput || contigPct >= 5.0));
+    const flagRetentionCopy = Boolean(!hasCompute && (rec.cloneUs > 0 || (rec.contigCopyUs > 0 && !rec.nonContiguousInput)));
     const primaryUs = totalGpuUs > 0 ? rec.gpuUs : rec.cpuUs;
     if (totalGpuUs > 0 && rec.gpuUs === 0 && rec.syncs === 0 && !flagNonContig && !flagRetentionCopy) continue;
     const pctTime = Number(Math.min(100, (primaryUs / denom) * 100).toFixed(1));
