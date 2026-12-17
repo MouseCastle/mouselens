@@ -72,7 +72,25 @@ function renderBaselineGaugeSvg(els, W, y0, rows, pal) {
   });
 }
 
-export function renderHoverSvg({ pre, post = null, basePost = null, hardware = null, dirty = false, dark = false, targetKind = null }) {
+export function computeAssumedMemoryUtil(assumedStrideElems, elemBytes = 4, lineBytes = 64) {
+  const eb = Math.max(1, Number(elemBytes) || 4);
+  const lb = Math.max(eb, Number(lineBytes) || 64);
+  const elemsPerLine = Math.max(1, Math.floor(lb / eb));
+  const s = Math.max(1, Number(assumedStrideElems) || 1);
+  return Math.min(1, Math.max(1 / elemsPerLine, 1 / s));
+}
+
+export function renderHoverSvg({
+  pre,
+  post = null,
+  basePost = null,
+  hardware = null,
+  dirty = false,
+  dark = false,
+  targetKind = null,
+  assumedStrideElems = null,
+  measuredUtil = null
+}) {
   const kind = targetKind || ((pre && (pre.shape === 'gpu-map' || pre.shape === 'shared-tile')) ? 'gpu' : 'cpu');
   const showGauges = !dirty && Boolean(post);
   const W = 380;
@@ -103,7 +121,12 @@ export function renderHoverSvg({ pre, post = null, basePost = null, hardware = n
 
     const bn = post.bottleneck || { primary: 'mem-bw', arithIntensity: 0.1 };
     const bankWay = post.bankConflictWay || 1;
-    const sectorUtil = post.sectorUtil != null ? post.sectorUtil : 1;
+    const baseSectorUtil = post.sectorUtil != null ? post.sectorUtil : 1;
+    const sectorUtil = measuredUtil != null
+      ? Math.min(1, Math.max(0.03125, Number(measuredUtil)))
+      : (assumedStrideElems != null
+        ? computeAssumedMemoryUtil(assumedStrideElems, pre.elemBytes || 4, 128)
+        : baseSectorUtil);
     const activeLanes = post.activeLanes != null ? post.activeLanes : 32;
     const isDiv = bn.primary === 'warp-divergence';
     const isStrided = sectorUtil < 0.5;
@@ -197,7 +220,8 @@ export function renderHoverSvg({ pre, post = null, basePost = null, hardware = n
   // -------------------------------------------------------------------------
   const { idealLanes, isaLabel } = resolveCpuPeak(pre, post, hardware);
   const is2D = pre.dims === 2;
-  const stride = dirty ? pre.strideElems : (post ? post.strideElems : pre.strideElems);
+  const rawStride = dirty ? pre.strideElems : (post ? post.strideElems : pre.strideElems);
+  const stride = assumedStrideElems != null ? Math.max(1, Number(assumedStrideElems)) : rawStride;
   const lanes = dirty ? 0 : (post ? post.lanes : 1);
   const bn = (!dirty && post && post.bottleneck) ? post.bottleneck : { primary: 'mem-bw', arithIntensity: 0.25, gatherScatterOps: 0 };
   const isGather = !dirty && bn.primary === 'gather-scatter';
@@ -330,7 +354,12 @@ export function renderHoverSvg({ pre, post = null, basePost = null, hardware = n
   }
 
   // Bottom 3-Axis Hardware Peak Baseline Gauges (CPU POST + optional Before Ghost Markers)
-  const cacheUtil = post.cacheUtil != null ? post.cacheUtil : 1;
+  const baseUtil = post.cacheUtil != null ? post.cacheUtil : 1;
+  const cacheUtil = measuredUtil != null
+    ? Math.min(1, Math.max(0.0625, Number(measuredUtil)))
+    : (assumedStrideElems != null
+      ? computeAssumedMemoryUtil(assumedStrideElems, pre.elemBytes || 4, 64)
+      : baseUtil);
   const ai = bn.arithIntensity != null ? bn.arithIntensity : 0.25;
   const cleanEff = isGather ? Math.max(0.08, 1 / (1 + (bn.gatherScatterOps || 0) / 4)) : Math.min(1, ai / 1.5);
 
@@ -352,7 +381,7 @@ export function renderHoverSvg({ pre, post = null, basePost = null, hardware = n
       baseFrac: baseCacheUtil,
       color: cacheUtil >= 0.9 ? pal.teal : pal.orange,
       textColor: cacheUtil >= 0.9 ? pal.teal : pal.orange,
-      valueText: `${Math.round(cacheUtil * 100)}% (s${stride})`
+      valueText: `${Number((cacheUtil * 100).toFixed(1))}% (s${stride})`
     },
     {
       label: 'SIMD',

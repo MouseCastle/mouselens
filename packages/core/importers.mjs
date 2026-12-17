@@ -68,6 +68,26 @@ function classifyNcuMetric(metricNameLower) {
   const m = metricNameLower;
   if (m.includes('gpu__time_duration') || m === 'duration' || /\bduration\b/.test(m)) return 'duration';
   if (
+    m.includes('l1tex__average_t_sectors_per_request_pipe_lsu_mem_global_op_ld') ||
+    m.includes('global load sectors/request') ||
+    /sectors.*per.*request.*global.*ld/.test(m)
+  ) return 'ld_sectors_per_req';
+  if (
+    m.includes('l1tex__average_t_sectors_per_request_pipe_lsu_mem_global_op_st') ||
+    m.includes('global store sectors/request') ||
+    /sectors.*per.*request.*global.*st/.test(m)
+  ) return 'st_sectors_per_req';
+  if (
+    m.includes('l2_theoretical_sectors_global_excessive') ||
+    m.includes('excessive sectors') ||
+    m.includes('excessive_sectors')
+  ) return 'excessive_sectors';
+  if (
+    m.includes('memory_l2_theoretical_sectors_global') ||
+    m.includes('l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum') ||
+    m.includes('global load sectors')
+  ) return 'total_sectors';
+  if (
     m.includes('dram__throughput') || m.includes('gpu__dram_throughput') ||
     m.includes('dram throughput') || m.includes('memory throughput')
   ) return 'dram';
@@ -84,7 +104,96 @@ function classifyNcuMetric(metricNameLower) {
 }
 
 /**
- * Parses NVIDIA Nsight Compute `ncu --csv` (2021–2026, Volta–Blackwell) into overlay entries.
+ * Parses `ncu --csv --page source` tables containing `Source File`/`File` + `Line`/`Source Line`
+ * + global sector / excessive sector columns into line-exact `.cu`/`.cuh` overlay entries.
+ */
+function parseNcuSourcePageCsv(lines, headerIdx, { defaultFile = '' } = {}) {
+  const rawHeaders = parseCsvLine(lines[headerIdx]);
+  const headers = rawHeaders.map(h => h.toLowerCase());
+  const fileCol = headers.findIndex(h => h === 'source file' || h === 'file' || h.includes('source file'));
+  const lineCol = headers.findIndex(h => h === 'line' || h === 'source line' || h === 'line no' || h === 'line #');
+  const codeCol = headers.findIndex(h => h === 'source' || h === 'source code');
+  const excessCol = headers.findIndex(h => h.includes('excessive') && h.includes('sector'));
+  const totalSectCol = headers.findIndex(h =>
+    (h.includes('l2_theoretical_sectors_global') && !h.includes('excessive')) ||
+    (h.includes('global') && h.includes('sector') && !h.includes('excessive') && !h.includes('request'))
+  );
+  const ldSectReqCol = headers.findIndex(h =>
+    h.includes('sectors_per_request') || h.includes('sectors/request') || h.includes('sectors per request')
+  );
+
+  let dataStart = headerIdx + 1;
+  if (dataStart < lines.length) {
+    const probe = parseCsvLine(lines[dataStart]);
+    if (probe.some(c => /^(?:sector|sectors|%|inst|cycle|cycles|ratio)$/i.test(c.trim()))) {
+      dataStart++;
+    }
+  }
+
+  const rows = [];
+  let sumExcess = 0;
+  for (let i = dataStart; i < lines.length; i++) {
+    const cols = parseCsvLine(lines[i]);
+    const ln = lineCol !== -1 ? parseInt(cols[lineCol], 10) : NaN;
+    if (!Number.isFinite(ln) || ln <= 0) continue;
+    const file = (fileCol !== -1 && cols[fileCol]) ? cols[fileCol] : defaultFile;
+    if (!file) continue;
+    const excess = excessCol !== -1 ? toNum(cols[excessCol]) : NaN;
+    const total = totalSectCol !== -1 ? toNum(cols[totalSectCol]) : NaN;
+    const sectPerReq = ldSectReqCol !== -1 ? toNum(cols[ldSectReqCol]) : NaN;
+    const hasExcess = Number.isFinite(excess) && excess > 0;
+    const hasHighRatio = Number.isFinite(sectPerReq) && sectPerReq > 4.5;
+    if (!hasExcess && !hasHighRatio) continue;
+    if (hasExcess) sumExcess += excess;
+    rows.push({
+      file,
+      line: ln,
+      code: codeCol !== -1 ? (cols[codeCol] || '').trim() : '',
+      excess: hasExcess ? excess : 0,
+      total: Number.isFinite(total) ? total : 0,
+      sectPerReq: hasHighRatio ? sectPerReq : null
+    });
+  }
+
+  const entries = rows.map(r => {
+    const excessPct = (r.total > 0 && r.excess > 0) ? Math.round((r.excess / r.total) * 100) : null;
+    const measuredSectorsPerReq = r.sectPerReq != null
+      ? Number(r.sectPerReq.toFixed(1))
+      : (r.total > 0 && r.excess > 0
+        ? Number(Math.min(32, (r.total / Math.max(1, r.total - r.excess)) * 4).toFixed(1))
+        : null);
+    const pctTime = sumExcess > 0 && r.excess > 0
+      ? Number(((r.excess / sumExcess) * 100).toFixed(1))
+      : (excessPct != null ? excessPct : 100);
+    const tag = measuredSectorsPerReq != null
+      ? `uncoalesced ${measuredSectorsPerReq.toFixed(1)} sect/req${excessPct != null ? ` (${excessPct}% excess)` : ''}`
+      : `uncoalesced ${r.excess} excess sectors`;
+    return {
+      file: r.file,
+      line: r.line,
+      code: r.code,
+      pctTime,
+      critical: true,
+      runtimeUncoalesced: true,
+      measuredSectorsPerReq,
+      tag
+    };
+  });
+
+  entries.sort((a, b) => (b.pctTime || 0) - (a.pctTime || 0));
+  return {
+    schemaVersion: '0.1',
+    source: 'ncu-source',
+    entries,
+    schemaHealth: {
+      status: entries.length > 0 ? 'ok' : 'partial',
+      warnings: entries.length > 0 ? [] : ['NCU source-page CSV parsed, but zero excessive global sector lines were found.']
+    }
+  };
+}
+
+/**
+ * Parses NVIDIA Nsight Compute `ncu --csv` (2021–2026, Volta–Blackwell) and `ncu --csv --page source`.
  */
 export function parseNcuCsv(csvText, {
   kernelLocations = {},
@@ -99,6 +208,19 @@ export function parseNcuCsv(csvText, {
       entries: [],
       schemaHealth: { status: lines.length === 0 ? 'ok' : 'mismatch', warnings: lines.length === 0 ? [] : ['Empty or truncated Nsight Compute CSV.'] }
     };
+  }
+
+  // Detect `ncu --csv --page source` first when `Source File`/`File` + `Line` headers are present without `Kernel Name`
+  const sourceHeaderIdx = lines.findIndex(l => {
+    const cols = parseCsvLine(l).map(h => h.toLowerCase());
+    const hasFile = cols.some(c => c === 'source file' || c === 'file' || c.includes('source file'));
+    const hasLine = cols.some(c => c === 'line' || c === 'source line' || c === 'line no' || c === 'line #');
+    const hasSect = cols.some(c => c.includes('sector') || c.includes('excessive'));
+    const hasKernel = cols.some(c => c.includes('kernel name'));
+    return hasFile && hasLine && hasSect && !hasKernel;
+  });
+  if (sourceHeaderIdx !== -1) {
+    return parseNcuSourcePageCsv(lines, sourceHeaderIdx, { defaultFile });
   }
 
   const headerIdx = lines.findIndex(l => /Kernel Name/i.test(l));
@@ -122,7 +244,17 @@ export function parseNcuCsv(csvText, {
   const unrecognizedMetrics = new Set();
   const ensure = kName => {
     if (!kernels.has(kName)) {
-      kernels.set(kName, { durationUs: null, dramPct: null, smPct: null, tcPct: null, stall: '' });
+      kernels.set(kName, {
+        durationUs: null,
+        dramPct: null,
+        smPct: null,
+        tcPct: null,
+        ldSectorsPerReq: null,
+        stSectorsPerReq: null,
+        excessiveSectors: null,
+        totalSectors: null,
+        stall: ''
+      });
     }
     return kernels.get(kName);
   };
@@ -150,6 +282,14 @@ export function parseNcuCsv(csvText, {
         rec.smPct = val;
       } else if (kind === 'tensor') {
         rec.tcPct = val;
+      } else if (kind === 'ld_sectors_per_req') {
+        rec.ldSectorsPerReq = Math.max(rec.ldSectorsPerReq || 0, val);
+      } else if (kind === 'st_sectors_per_req') {
+        rec.stSectorsPerReq = Math.max(rec.stSectorsPerReq || 0, val);
+      } else if (kind === 'excessive_sectors') {
+        rec.excessiveSectors = (rec.excessiveSectors || 0) + val;
+      } else if (kind === 'total_sectors') {
+        rec.totalSectors = (rec.totalSectors || 0) + val;
       } else if (kind === 'stall_long' && val >= 20) {
         rec.stall = `stall:mem ${Math.round(val)}%`;
       } else if (kind === 'stall_short' && val >= 20 && !rec.stall) {
@@ -193,6 +333,10 @@ export function parseNcuCsv(csvText, {
         else if (ck.kind === 'dram') rec.dramPct = val;
         else if (ck.kind === 'sm') rec.smPct = val;
         else if (ck.kind === 'tensor') rec.tcPct = val;
+        else if (ck.kind === 'ld_sectors_per_req') rec.ldSectorsPerReq = Math.max(rec.ldSectorsPerReq || 0, val);
+        else if (ck.kind === 'st_sectors_per_req') rec.stSectorsPerReq = Math.max(rec.stSectorsPerReq || 0, val);
+        else if (ck.kind === 'excessive_sectors') rec.excessiveSectors = (rec.excessiveSectors || 0) + val;
+        else if (ck.kind === 'total_sectors') rec.totalSectors = (rec.totalSectors || 0) + val;
         else if (ck.kind === 'stall_long' && val >= 20) rec.stall = `stall:mem ${Math.round(val)}%`;
         else if (ck.kind === 'stall_short' && val >= 20 && !rec.stall) rec.stall = `stall:short ${Math.round(val)}%`;
         else if (ck.kind === 'bank_conflict' && val > 0 && !rec.stall) rec.stall = `bank-conflict ${Math.round(val)}`;
@@ -209,7 +353,9 @@ export function parseNcuCsv(csvText, {
   let anyMatchedMetric = false;
   for (const r of kernels.values()) {
     if (r.durationUs !== null) { totalDur += r.durationUs; anyMatchedMetric = true; }
-    if (r.dramPct !== null || r.smPct !== null || r.tcPct !== null) anyMatchedMetric = true;
+    if (r.dramPct !== null || r.smPct !== null || r.tcPct !== null || r.ldSectorsPerReq !== null || r.stSectorsPerReq !== null || r.excessiveSectors !== null) {
+      anyMatchedMetric = true;
+    }
   }
 
   const entries = [];
@@ -219,6 +365,22 @@ export function parseNcuCsv(csvText, {
       : null;
     const loc = kernelLocations[kName] || { file: defaultFile || `${kName}.cu`, line: 1 };
     const tags = [];
+    const worstSectPerReq = Math.max(r.ldSectorsPerReq || 0, r.stSectorsPerReq || 0);
+    const excessRatio = (r.totalSectors > 0 && r.excessiveSectors != null) ? (r.excessiveSectors / r.totalSectors) : 0;
+    const runtimeUncoalesced = Boolean(worstSectPerReq > 4.5 || excessRatio >= 0.30);
+    const measuredSectorsPerReq = worstSectPerReq > 0
+      ? Number(worstSectPerReq.toFixed(1))
+      : (excessRatio >= 0.30
+        ? Number(Math.min(32, (r.totalSectors / Math.max(1, r.totalSectors - r.excessiveSectors)) * 4).toFixed(1))
+        : null);
+
+    if (runtimeUncoalesced) {
+      tags.push(
+        worstSectPerReq > 4.5
+          ? `uncoalesced ${worstSectPerReq.toFixed(1)} sect/req`
+          : `uncoalesced ${Math.round(excessRatio * 100)}% excess sectors`
+      );
+    }
     if (r.tcPct !== null && r.tcPct >= 10) tags.push(`TC ${Math.round(r.tcPct)}%`);
     if (r.dramPct !== null && r.smPct !== null) {
       tags.push(r.dramPct >= r.smPct ? `HBM ${Math.round(r.dramPct)}%` : `SM ${Math.round(r.smPct)}%`);
@@ -229,14 +391,19 @@ export function parseNcuCsv(csvText, {
     }
     if (r.stall) tags.push(r.stall);
 
-    entries.push({
+    const entry = {
       file: loc.file,
       line: loc.line,
       kernel: kName,
       pctTime,
       critical: pctTime !== null ? pctTime >= criticalThresholdPct : true,
       tag: tags.join(' · ') || 'GPU kernel'
-    });
+    };
+    if (runtimeUncoalesced) {
+      entry.runtimeUncoalesced = true;
+      if (measuredSectorsPerReq != null) entry.measuredSectorsPerReq = measuredSectorsPerReq;
+    }
+    entries.push(entry);
   }
 
   const warnings = [];
@@ -259,11 +426,47 @@ export function parseNcuCsv(csvText, {
 export function parsePerfReport(reportText, { criticalThresholdPct = 5.0 } = {}) {
   const entries = [];
   let nonEmptyDataLines = 0;
+  let currentEventName = '';
+  let cacheMissPrefix = '';
+
+  const updatePerfEvent = evName => {
+    currentEventName = String(evName || '').trim();
+    const low = currentEventName.toLowerCase();
+    if (/llc-.*miss/i.test(low)) cacheMissPrefix = 'LLC-miss';
+    else if (/l1-dcache-.*miss|dcache-.*miss/i.test(low)) cacheMissPrefix = 'L1d-miss';
+    else if (/cache-miss|dtlb-.*miss/i.test(low)) cacheMissPrefix = 'cache-miss';
+    else cacheMissPrefix = '';
+  };
 
   for (const rawLine of String(reportText || '').split(/\r?\n/)) {
     const t = rawLine.trim();
-    if (!t || t.startsWith('#')) continue;
+    if (!t) continue;
+    if (t.startsWith('#')) {
+      const evM = t.match(/^#\s*Samples:.*?\bof\s+event\s+['"]([^'"]+)['"]/i)
+        || t.match(/^#\s*Event:\s*([^\s]+)/i);
+      if (evM) updatePerfEvent(evM[1]);
+      continue;
+    }
     nonEmptyDataLines++;
+
+    const buildEntry = (file, line, pctTime, sym) => {
+      const isCacheMiss = Boolean(cacheMissPrefix);
+      const tag = isCacheMiss
+        ? `${cacheMissPrefix} ${pctTime}%${sym ? ' · ' + sym : ''}`
+        : (sym ? `perf · ${sym}` : 'perf hotspot');
+      const entry = {
+        file,
+        line,
+        pctTime,
+        critical: pctTime >= criticalThresholdPct,
+        tag
+      };
+      if (isCacheMiss) {
+        entry.runtimeCacheMiss = true;
+        entry.event = currentEventName;
+      }
+      return entry;
+    };
 
     // Format 1: Field-separated CSV (`42.15%,kernels.cpp:88,matmul_ikj` or `42.15%,kernels.cpp:88,[.] matmul_ikj`)
     if (t.includes(',')) {
@@ -274,13 +477,7 @@ export function parsePerfReport(reportText, { criticalThresholdPct = 5.0 } = {})
         if (pctM && locM) {
           const pctTime = Number(parseFloat(pctM[1]).toFixed(1));
           const sym = (cols[2] || '').replace(/^\[.\]\s*/, '').trim();
-          entries.push({
-            file: locM[1],
-            line: parseInt(locM[2], 10),
-            pctTime,
-            critical: pctTime >= criticalThresholdPct,
-            tag: sym ? `perf · ${sym}` : 'perf hotspot'
-          });
+          entries.push(buildEntry(locM[1], parseInt(locM[2], 10), pctTime, sym));
           continue;
         }
       }
@@ -293,13 +490,7 @@ export function parsePerfReport(reportText, { criticalThresholdPct = 5.0 } = {})
     const file = m[2];
     const line = parseInt(m[3], 10);
     const sym = (m[4] || '').trim();
-    entries.push({
-      file,
-      line,
-      pctTime,
-      critical: pctTime >= criticalThresholdPct,
-      tag: sym ? `perf · ${sym}` : 'perf hotspot'
-    });
+    entries.push(buildEntry(file, line, pctTime, sym));
   }
 
   const schemaHealth = (nonEmptyDataLines > 0 && entries.length === 0)
@@ -319,10 +510,27 @@ function parsePythonFrameName(name = '') {
   return { file: m[1].trim(), line: parseInt(m[2], 10), func: m[3].trim() };
 }
 
+function hasNonContiguousInputStrides(args) {
+  if (!args || typeof args !== 'object') return false;
+  let strides = args['Input Strides'] ?? args.input_strides;
+  if (typeof strides === 'string') {
+    try { strides = JSON.parse(strides); } catch { return false; }
+  }
+  if (!Array.isArray(strides)) return false;
+  for (const s of strides) {
+    if (Array.isArray(s) && s.length >= 2) {
+      const inner = Number(s[s.length - 1]);
+      if (Number.isFinite(inner) && inner > 1) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Parses standard PyTorch Kineto / Chrome Trace JSON (`traceEvents` with `ph: 'X'`)
  * directly into per-line `.py` overlay entries, correlating `python_function` frames with
- * `cuda_runtime`/`cuda_driver` launches and GPU `kernel` durations.
+ * `cuda_runtime`/`cuda_driver` launches, GPU `kernel` durations, non-contiguous `Input Strides`,
+ * and hidden `aten::contiguous` / `aten::_to_copy` overhead.
  */
 export function parseKinetoTrace(jsonText, { criticalThresholdPct = 5.0 } = {}) {
   const raw = typeof jsonText === 'string' ? JSON.parse(jsonText) : jsonText;
@@ -338,6 +546,7 @@ export function parseKinetoTrace(jsonText, { criticalThresholdPct = 5.0 } = {}) 
 
   const pyFramesByTid = new Map(); // tid -> [{ ts, end, file, line, func, dur }]
   const runtimeByCorr = new Map(); // corrId -> { tid, ts, dur, name, isSync }
+  const cpuOps = []; // { tid, ts, dur, name, isContigCopy, nonContiguousInput }
   const gpuKernels = []; // { corrId, dur, name }
   let totalCpuOrGpuEvents = 0;
 
@@ -368,6 +577,16 @@ export function parseKinetoTrace(jsonText, { criticalThresholdPct = 5.0 } = {}) 
     } else if (cat.includes('cuda_runtime') || cat.includes('cuda_driver') || cat.includes('cpu_op')) {
       const isSync = /synchronize|streamwait|device_sync/i.test(name);
       if (corrId) runtimeByCorr.set(corrId, { tid, ts, dur, name, isSync });
+      if (cat.includes('cpu_op')) {
+        cpuOps.push({
+          tid,
+          ts,
+          dur,
+          name,
+          isContigCopy: /\b(?:aten::contiguous|aten::_to_copy)\b/i.test(name),
+          nonContiguousInput: hasNonContiguousInputStrides(ev.args)
+        });
+      }
       totalCpuOrGpuEvents++;
     }
   }
@@ -403,10 +622,21 @@ export function parseKinetoTrace(jsonText, { criticalThresholdPct = 5.0 } = {}) 
     return best;
   }
 
-  const byLoc = new Map(); // `${file}:${line}` -> { file, line, func, gpuUs, cpuUs, syncs }
+  const byLoc = new Map(); // `${file}:${line}` -> { file, line, func, gpuUs, cpuUs, contigCopyUs, nonContiguousInput, syncs }
   const touch = f => {
     const k = `${f.file}:${f.line}`;
-    if (!byLoc.has(k)) byLoc.set(k, { file: f.file, line: f.line, func: f.func, gpuUs: 0, cpuUs: 0, syncs: 0 });
+    if (!byLoc.has(k)) {
+      byLoc.set(k, {
+        file: f.file,
+        line: f.line,
+        func: f.func,
+        gpuUs: 0,
+        cpuUs: 0,
+        contigCopyUs: 0,
+        nonContiguousInput: false,
+        syncs: 0
+      });
+    }
     return byLoc.get(k);
   };
 
@@ -421,6 +651,18 @@ export function parseKinetoTrace(jsonText, { criticalThresholdPct = 5.0 } = {}) 
       const rec = touch(frame);
       rec.gpuUs += k.dur;
     }
+  }
+
+  // Attribute `cpu_op` non-contiguous strides and hidden `aten::contiguous` / `_to_copy` durations
+  let totalCpuOpUs = 0;
+  for (const op of cpuOps) {
+    totalCpuOpUs += op.dur;
+    if (!op.isContigCopy && !op.nonContiguousInput) continue;
+    const frame = findEnclosingPyFrame(op.tid, op.ts);
+    if (!frame) continue;
+    const rec = touch(frame);
+    if (op.isContigCopy) rec.contigCopyUs += op.dur;
+    if (op.nonContiguousInput) rec.nonContiguousInput = true;
   }
 
   // Attribute sync calls and CPU frame durations
@@ -440,25 +682,31 @@ export function parseKinetoTrace(jsonText, { criticalThresholdPct = 5.0 } = {}) 
   }
 
   const denom = totalGpuUs > 0 ? totalGpuUs : Math.max(1, totalCpuUs);
+  const contigDenom = Math.max(1, totalGpuUs, totalCpuUs, totalCpuOpUs);
   const entries = [];
   for (const rec of byLoc.values()) {
+    const contigPct = (rec.contigCopyUs / contigDenom) * 100;
+    const flagNonContig = Boolean(rec.nonContiguousInput || contigPct >= 5.0);
     const primaryUs = totalGpuUs > 0 ? rec.gpuUs : rec.cpuUs;
-    if (totalGpuUs > 0 && rec.gpuUs === 0 && rec.syncs === 0) continue;
+    if (totalGpuUs > 0 && rec.gpuUs === 0 && rec.syncs === 0 && !flagNonContig) continue;
     const pctTime = Number(Math.min(100, (primaryUs / denom) * 100).toFixed(1));
     const tags = [];
     if (totalGpuUs > 0) tags.push(`GPU ${Math.round(pctTime)}%`);
     else tags.push(`CPU ${Math.round(pctTime)}%`);
     if (rec.syncs > 0) tags.push('sync');
+    if (flagNonContig) tags.push('⚠ non-contiguous view -> .contiguous() copy');
     if (rec.func) tags.push(rec.func);
 
-    entries.push({
+    const entry = {
       file: rec.file,
       line: rec.line,
       func: rec.func,
       pctTime,
-      critical: pctTime >= criticalThresholdPct || rec.syncs > 0,
+      critical: pctTime >= criticalThresholdPct || rec.syncs > 0 || flagNonContig,
       tag: tags.join(' · ')
-    });
+    };
+    if (flagNonContig) entry.nonContiguousView = true;
+    entries.push(entry);
   }
 
   entries.sort((a, b) => (b.pctTime || 0) - (a.pctTime || 0));
@@ -827,7 +1075,7 @@ export function importProfilerReport(content, { format = 'auto', filePath = '', 
     return parseMousetrapReport(parsed, opts);
   }
 
-  if (ext === '.csv' || /Kernel Name/i.test(trimmed)) {
+  if (ext === '.csv' || /Kernel Name/i.test(trimmed) || (/(?:Source File|File)/i.test(trimmed) && /(?:Source Line|Line)/i.test(trimmed) && /sector/i.test(trimmed))) {
     return parseNcuCsv(text, opts);
   }
   return parsePerfReport(text, opts);

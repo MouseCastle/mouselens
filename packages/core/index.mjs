@@ -61,6 +61,7 @@ import {
 import { isAbortError } from './proc.mjs';
 
 export { parsePreCompile, parseCudaPreCompile } from './pre-ast.mjs';
+export { classifyMemoryAccessGeometry, collectCudaThreadAliases, extractSubscriptsLinear } from './affine-stride.mjs';
 export { hasMsvc, resolveMsvcToolchain, parseMsvcVecReport } from './adapters/msvc.mjs';
 export { hasClang, resolveClangBin, parseClangRemarks, matchClangLoopPost } from './adapters/clang.mjs';
 export { hasGcc, resolveGccBin, parseGccOptInfo, matchGccLoopPost } from './adapters/gcc.mjs';

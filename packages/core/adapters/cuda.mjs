@@ -139,6 +139,12 @@ export function parsePtxEntries(ptxText, targetFile = null) {
     let curSrcLine = null;
     let curBelongs = targetIds === null;
 
+    // Lightweight `%tid.x` × `.param` taint provenance tracking (zero-overhead linear scan)
+    const tidTainted = new Set(['%tid.x']);
+    const paramTainted = new Set();
+    const scaledAddrTainted = new Set();
+    let ptxParametricStride = false;
+
     const touchDiag = ln => {
       if (!lineDiagnostics.has(ln)) {
         lineDiagnostics.set(ln, {
@@ -148,7 +154,8 @@ export function parsePtxEntries(ptxText, targetFile = null) {
           vecGlobalLoads: 0,
           asyncCopyOps: 0,
           tensorCoreOps: 0,
-          dp4aOps: 0
+          dp4aOps: 0,
+          ptxParametricStrideOps: 0
         });
       }
       return lineDiagnostics.get(ln);
@@ -170,6 +177,46 @@ export function parsePtxEntries(ptxText, targetFile = null) {
       }
       if (l.startsWith('.loc')) continue;
       ptxLines.push(l);
+
+      // Update `%tid.x` and `.param` taint sets
+      let hitParametricGlobal = false;
+      const ldParamM = l.match(/^ld\.param\S*\s+(%\w+)\s*,/);
+      if (ldParamM) {
+        paramTainted.add(ldParamM[1]);
+      } else {
+        const opM = l.match(/^(mov|cvt|shl|mul|mad|add)\S*\s+(%\w+)\s*,\s*(.+?);?$/);
+        if (opM) {
+          const op = opM[1];
+          const dst = opM[2];
+          const rhsTokens = opM[3].split(',').map(x => x.trim());
+          const a = rhsTokens[0] || '';
+          const b = rhsTokens[1] || '';
+          const c = rhsTokens[2] || '';
+          if (op === 'mul' || op === 'mad') {
+            if (scaledAddrTainted.has(a) || scaledAddrTainted.has(b) || scaledAddrTainted.has(c)) {
+              scaledAddrTainted.add(dst);
+            } else if ((tidTainted.has(a) && paramTainted.has(b)) || (tidTainted.has(b) && paramTainted.has(a))) {
+              scaledAddrTainted.add(dst);
+            } else if (tidTainted.has(a) || tidTainted.has(b) || tidTainted.has(c)) {
+              tidTainted.add(dst);
+            }
+          } else if (op === 'add') {
+            if (scaledAddrTainted.has(a) || scaledAddrTainted.has(b)) scaledAddrTainted.add(dst);
+            else if (tidTainted.has(a) || tidTainted.has(b)) tidTainted.add(dst);
+          } else {
+            if (scaledAddrTainted.has(a)) scaledAddrTainted.add(dst);
+            else if (tidTainted.has(a)) tidTainted.add(dst);
+            else if (paramTainted.has(a)) paramTainted.add(dst);
+          }
+        } else if (/^(?:ld|st)\.global\b/.test(l)) {
+          const addrM = l.match(/\[(%\w+)/);
+          if (addrM && scaledAddrTainted.has(addrM[1])) {
+            ptxParametricStride = true;
+            hitParametricGlobal = true;
+          }
+        }
+      }
+
       if (curBelongs) {
         asmLines.push({ srcLine: curSrcLine, text: l });
         if (curSrcLine !== null) {
@@ -181,6 +228,7 @@ export function parsePtxEntries(ptxText, targetFile = null) {
           if (/\bcp\.async(?:\.bulk)?\b/.test(l)) d.asyncCopyOps++;
           if (/\b(?:mma\.sync|wgmma\.mma_async|tcgen05\.mma)\b/.test(l)) d.tensorCoreOps++;
           if (/\bdp4a\.[us]32\.[us]32\b/.test(l)) d.dp4aOps++;
+          if (hitParametricGlobal) d.ptxParametricStrideOps++;
         }
       }
     }
@@ -223,6 +271,7 @@ export function parsePtxEntries(ptxText, targetFile = null) {
       addMulOps,
       condBranches,
       ptxStrideElems,
+      ptxParametricStride,
       ptxAsm: ptxLines.slice(0, 30),
       asmLines: (asmLines.length > 0 ? asmLines : ptxLines.map(text => ({ srcLine: null, text }))).slice(0, 2000)
     });
@@ -593,6 +642,7 @@ export function matchCudaKernelPost(kernelEntry, buildResult) {
       asyncCopyOps: 0,
       tensorCoreOps: 0,
       dp4aOps: 0,
+      ptxParametricStrideOps: 0,
       spillLines: [],
       fp64Lines: [],
       scopedAsmLines: []
@@ -610,6 +660,7 @@ export function matchCudaKernelPost(kernelEntry, buildResult) {
         out.asyncCopyOps += d.asyncCopyOps;
         out.tensorCoreOps += d.tensorCoreOps;
         out.dp4aOps += d.dp4aOps;
+        out.ptxParametricStrideOps += d.ptxParametricStrideOps || 0;
         if (d.localSpillOps > 0) out.spillLines.push(ln);
         if (d.fp64Ops > 0) out.fp64Lines.push(ln);
       }
@@ -621,6 +672,7 @@ export function matchCudaKernelPost(kernelEntry, buildResult) {
         out.asyncCopyOps = block.asyncCopyOps || 0;
         out.tensorCoreOps = block.tensorCoreOps || 0;
         out.dp4aOps = block.dp4aOps || 0;
+        out.ptxParametricStrideOps = block.ptxParametricStride ? 1 : 0;
       }
       const inRangeAsm = (block.asmLines || []).filter(a => a.srcLine >= fnStart && a.srcLine <= fnEnd);
       out.scopedAsmLines = cudaRole === 'device'
@@ -634,6 +686,7 @@ export function matchCudaKernelPost(kernelEntry, buildResult) {
       out.asyncCopyOps = block.asyncCopyOps || 0;
       out.tensorCoreOps = block.tensorCoreOps || 0;
       out.dp4aOps = block.dp4aOps || 0;
+      out.ptxParametricStrideOps = block.ptxParametricStride ? 1 : 0;
       out.scopedAsmLines = block.asmLines || [];
     }
     return out;
@@ -699,6 +752,7 @@ export function matchCudaKernelPost(kernelEntry, buildResult) {
   let asyncCopyOps = 0;
   let tensorCoreOps = 0;
   let dp4aOps = 0;
+  let ptxParametricStride = false;
   const spillLinesSet = new Set();
   const fp64LinesSet = new Set();
   let scopedAsmLines = [];
@@ -712,6 +766,9 @@ export function matchCudaKernelPost(kernelEntry, buildResult) {
     asyncCopyOps = Math.max(asyncCopyOps, d.asyncCopyOps);
     tensorCoreOps = Math.max(tensorCoreOps, d.tensorCoreOps);
     dp4aOps = Math.max(dp4aOps, d.dp4aOps);
+    if (d.ptxParametricStrideOps > 0 || (cudaRole === 'global' && sp.ptx?.ptxParametricStride)) {
+      ptxParametricStride = true;
+    }
     for (const ln of d.spillLines) spillLinesSet.add(ln);
     for (const ln of d.fp64Lines) fp64LinesSet.add(ln);
     if (scopedAsmLines.length === 0 && d.scopedAsmLines.length > 0) {
@@ -733,6 +790,7 @@ export function matchCudaKernelPost(kernelEntry, buildResult) {
   const spillLines = [...spillLinesSet].sort((a, b) => a - b);
   const fp64Lines = [...fp64LinesSet].sort((a, b) => a - b);
   const scalarizedGlobalLoad = Boolean(elemBytes <= 2 && vecGlobalLoads === 0 && asyncCopyOps === 0 && narrowGlobalLoads >= 4);
+  const runtimeStrideKind = pre.runtimeStrideKind || (ptxParametricStride ? 'parametric-stride' : 'unit');
 
   let primary = 'mem-bw';
   if (spillBytes > 0) primary = 'reg-spill';
@@ -742,6 +800,8 @@ export function matchCudaKernelPost(kernelEntry, buildResult) {
   else if (pre.hasBranch) primary = 'warp-divergence';
   else if (scalarizedGlobalLoad) primary = 'scalarized-load';
   else if (sectorUtil < 0.5) primary = 'uncoalesced';
+  else if (runtimeStrideKind === 'indirect-gather') primary = 'runtime-gather';
+  else if (runtimeStrideKind === 'parametric-stride' || (ptxParametricStride && runtimeStrideKind !== 'definite-strided')) primary = 'runtime-stride';
   else if (tensorCoreOps > 0 || arithIntensity >= 4.0) primary = 'compute';
 
   const specializations = allSpecs.slice(0, 8).map(s => ({
@@ -788,6 +848,8 @@ export function matchCudaKernelPost(kernelEntry, buildResult) {
     fp64Ops,
     fp64Lines,
     scalarizedGlobalLoad,
+    ptxParametricStride,
+    runtimeStrideKind,
     occupancyPct: worst.occupancyPct,
     usesTensorCore: tensorCoreOps > 0,
     usesAsyncCopy: asyncCopyOps > 0,
@@ -813,7 +875,8 @@ export function matchCudaKernelPost(kernelEntry, buildResult) {
       usesTensorCore: tensorCoreOps > 0,
       usesAsyncCopy: asyncCopyOps > 0,
       fp64Ops,
-      scalarizedGlobalLoad
+      scalarizedGlobalLoad,
+      ptxParametricStride
     }
   };
 }

@@ -10,6 +10,7 @@
  * Strictly mechanical: NEVER speculates about compiler SIMD width.
  */
 import { hashSource, detectTargetKind } from './ir.mjs';
+import { classifyMemoryAccessGeometry, collectCudaThreadAliases } from './affine-stride.mjs';
 
 function stripCommentsPreserveLines(src) {
   const len = src.length;
@@ -691,22 +692,26 @@ function extractLoopsInRange(cleanSrc, rawSrc, rawLines, lineStarts, rangeStart,
 
     let nestDepth = 1;
     let activeVar = outerVar || 'i';
+    const outerVars = [];
     let innerStartLine = startLine;
     let activeBody = loopClean;
+    let innerHeader = header;
     const nestedForRe = /\bfor\s*\(([^)]+)\)/g;
     let nf;
     const innerSegment = cleanSrc.slice(parenClose + 1, bodyEnd);
     while ((nf = nestedForRe.exec(innerSegment)) !== null) {
+      if (activeVar && !outerVars.includes(activeVar)) outerVars.push(activeVar);
       nestDepth++;
       const iv = nf[1].match(/(?:int|size_t|unsigned)?\s*([A-Za-z_]\w*)\s*=/);
       if (iv) activeVar = iv[1];
+      innerHeader = nf[1].trim();
       const absInnerPos = parenClose + 1 + nf.index;
       innerStartLine = lineAt(lineStarts, absInnerPos);
       activeBody = cleanSrc.slice(absInnerPos, bodyEnd + 1);
     }
     const dims = nestDepth >= 2 ? 2 : 1;
 
-    // Parse literal stride on the innermost induction variable `activeVar`
+    // Parse literal & affine runtime stride on the innermost induction variable `activeVar`
     let strideElems = 1;
     let layoutOrder = dims === 2 ? 'row' : 'linear';
     const stepRe = new RegExp(`\\b${activeVar}\\s*\\+=\\s*(\\d+)`);
@@ -716,15 +721,29 @@ function extractLoopsInRange(cleanSrc, rawSrc, rawLines, lineStarts, rangeStart,
     const mulM = activeBody.match(mulRe);
     const mulVarM = activeBody.match(mulVarRe);
 
+    const affine = classifyMemoryAccessGeometry(activeBody, {
+      targetKind: 'cpu',
+      activeVar,
+      outerVars,
+      loopHeader: innerHeader
+    });
+
     if (mulM) {
       strideElems = Math.max(1, parseInt(mulM[1], 10));
     } else if (stepM) {
       strideElems = Math.max(1, parseInt(stepM[1], 10));
-    } else if (dims === 2 && mulVarM) {
+    } else if (affine.runtimeStrideKind === 'definite-strided' || (dims === 2 && mulVarM)) {
       // e.g. a[j * cols + i] or b[k * n + j] where inner var multiplies row stride -> col-major jump!
       layoutOrder = 'col';
       strideElems = 8; // Symbolic non-unit stride marker (row-width jump)
     }
+
+    const runtimeStrideKind = (dims === 2 && layoutOrder === 'col' && affine.runtimeStrideKind === 'unit')
+      ? 'definite-strided'
+      : affine.runtimeStrideKind;
+    const strideSymbol = affine.strideSymbol || (dims === 2 && layoutOrder === 'col' && mulVarM ? mulVarM[1] : null);
+    const symbolicStride = Boolean((dims === 2 && layoutOrder === 'col') || affine.symbolicStride);
+    const runtimeAlignContract = affine.runtimeAlignContract || null;
 
     // Extract array reads, writes, scalar reductions, ops, and branches
     const inputs = [];
@@ -801,7 +820,13 @@ function extractLoopsInRange(cleanSrc, rawSrc, rawLines, lineStarts, rangeStart,
     const id = `${fnMeta.name}#L${innerStartLine}`;
     const intentionalContract = hasIntentionalPragma(rawLines, startLine, endLine);
     const hasInPlaceDependence = dims >= 2 && Boolean(output && inputs.includes(output));
-    const phases = extractCpuLoopPhases(loopClean, startLine, innerStartLine, { layoutOrder, strideElems, intentionalContract });
+    const phases = extractCpuLoopPhases(loopClean, startLine, innerStartLine, {
+      layoutOrder,
+      strideElems,
+      intentionalContract,
+      runtimeStrideKind,
+      strideSymbol
+    });
 
     loops.push({
       id,
@@ -830,7 +855,10 @@ function extractLoopsInRange(cleanSrc, rawSrc, rawLines, lineStarts, rangeStart,
         elemBytes: fnMeta.elemBytes,
         strideElems,
         strideBytes,
-        symbolicStride: dims === 2 && layoutOrder === 'col',
+        symbolicStride,
+        strideSymbol,
+        runtimeStrideKind,
+        runtimeAlignContract,
         dependency,
         restrict: fnMeta.restrict,
         intentionalContract,
@@ -867,11 +895,32 @@ function extractCpuLoopPhases(loopClean, startLine, innerStartLine, ctx) {
       });
       continue;
     }
-    if (ctx.strideElems > 1 && /\[[^\]]+\]/.test(t)) {
+    if (ctx.runtimeStrideKind === 'parametric-stride' && /\[[^\]]+\]/.test(t)) {
       phases.push({
         line: ln,
         role: 'load',
-        label: ctx.intentionalContract ? `load · strided s${ctx.strideElems} (intentional)` : `load · ⚠ strided s${ctx.strideElems}`,
+        label: `load · ? runtime-stride (${ctx.strideSymbol || 's'})`,
+        warn: false
+      });
+      continue;
+    }
+    if (ctx.runtimeStrideKind === 'indirect-gather' && /\[[^\]]+\]/.test(t)) {
+      phases.push({
+        line: ln,
+        role: 'load',
+        label: `load · ? runtime-gather (${ctx.strideSymbol || 'idx[..]'})`,
+        warn: false
+      });
+      continue;
+    }
+    if (ctx.strideElems > 1 && /\[[^\]]+\]/.test(t)) {
+      const sTag = ctx.runtimeStrideKind === 'definite-strided' && ctx.strideSymbol
+        ? `s=${ctx.strideSymbol}`
+        : `s${ctx.strideElems}`;
+      phases.push({
+        line: ln,
+        role: 'load',
+        label: ctx.intentionalContract ? `load · strided ${sTag} (intentional)` : `load · ⚠ strided ${sTag}`,
         warn: !ctx.intentionalContract
       });
       continue;
@@ -983,6 +1032,43 @@ function extractCudaPhases(snippetClean, startLine, ctx) {
     }
 
     if (/\[[^\]]+\]/.test(t)) {
+      const lineGeom = ctx.cudaAliases
+        ? classifyMemoryAccessGeometry(t, {
+          targetKind: 'gpu',
+          cudaAliases: ctx.cudaAliases,
+          excludeArrays: ctx.excludeArrays
+        })
+        : null;
+
+      if (lineGeom && lineGeom.runtimeStrideKind === 'definite-strided') {
+        const sym = lineGeom.strideSymbol || 'N';
+        phases.push({
+          line: ln,
+          role: 'copy',
+          label: ctx.intentionalContract ? `copy · strided s=${sym} (intentional)` : `copy · ⚠ uncoalesced s=${sym}`,
+          warn: !ctx.intentionalContract
+        });
+        continue;
+      }
+      if (lineGeom && lineGeom.runtimeStrideKind === 'parametric-stride') {
+        phases.push({
+          line: ln,
+          role: 'copy',
+          label: `copy · ? runtime-stride (${lineGeom.strideSymbol || 's'})`,
+          warn: false
+        });
+        continue;
+      }
+      if (lineGeom && lineGeom.runtimeStrideKind === 'indirect-gather') {
+        phases.push({
+          line: ln,
+          role: 'copy',
+          label: `copy · ? runtime-gather (${lineGeom.strideSymbol || 'idx[..]'})`,
+          warn: false
+        });
+        continue;
+      }
+
       const mulM = t.match(/\[\s*[A-Za-z_]\w*\s*\*\s*(\d+)\s*\]/);
       if (mulM && parseInt(mulM[1], 10) > 1) {
         phases.push({
@@ -1042,12 +1128,26 @@ export function parseCudaPreCompile(srcText, fileName = 'kernels.cu') {
 
     // Mechanical CUDA PRE facts
     const mulM = snippetClean.match(/\[\s*[A-Za-z_]\w*\s*\*\s*(\d+)\s*\]/);
-    const strideElems = mulM ? Math.max(1, parseInt(mulM[1], 10)) : 1;
+    const literalStrideElems = mulM ? Math.max(1, parseInt(mulM[1], 10)) : 1;
     const hasWarpDivergence = /\bif\s*\([^)]*threadIdx\.[xyz]\s*(?:&\s*1|%\s*2)/.test(snippetClean);
 
     // Production shared memory: extern __shared__, literal 2D [R][C], or symbolic/padded 2D [BM][BN + PAD]
     const isDynamicShared = /\bextern\s+__shared__\b/.test(snippetClean);
     const shDecl2d = snippetClean.match(/__shared__\s+(?:[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)\s+([A-Za-z_]\w*)\s*\[\s*([^\]]+)\s*\]\s*\[\s*([^\]]+)\s*\]/);
+    const shDeclAny = snippetClean.match(/__shared__\s+(?:[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)\s+([A-Za-z_]\w*)\s*\[/);
+    const sharedExclude = new Set();
+    if (shDecl2d) sharedExclude.add(shDecl2d[1]);
+    if (shDeclAny) sharedExclude.add(shDeclAny[1]);
+
+    const cudaAliases = collectCudaThreadAliases(snippetClean);
+    const affine = classifyMemoryAccessGeometry(snippetClean, {
+      targetKind: 'gpu',
+      cudaAliases,
+      excludeArrays: sharedExclude.size > 0 ? sharedExclude : null
+    });
+    const strideElems = affine.runtimeStrideKind === 'definite-strided'
+      ? Math.max(8, literalStrideElems)
+      : Math.max(literalStrideElems, affine.literalStride || 1);
     const shColExpr = shDecl2d ? shDecl2d[3].trim() : '';
     const literalCols = /^\d+$/.test(shColExpr) ? parseInt(shColExpr, 10) : 0;
     const hasSymbolicPad = Boolean(
@@ -1100,7 +1200,9 @@ export function parseCudaPreCompile(srcText, fileName = 'kernels.cu') {
     const phases = extractCudaPhases(snippetClean, startLine, {
       sharedName: shDecl2d ? shDecl2d[1] : null,
       bankConflictWay,
-      intentionalContract
+      intentionalContract,
+      cudaAliases,
+      excludeArrays: sharedExclude.size > 0 ? sharedExclude : null
     });
 
     const shape = isDynamicShared && !shDecl2d
@@ -1110,7 +1212,11 @@ export function parseCudaPreCompile(srcText, fileName = 'kernels.cu') {
       ? 'dynamic-shared'
       : (shDecl2d
         ? (bankConflictWay > 1 ? `bank-${bankConflictWay}` : 'bank-padded')
-        : (effectiveStride > 1 ? 'strided' : 'coalesced'));
+        : (effectiveStride > 1 || affine.runtimeStrideKind === 'definite-strided'
+          ? 'strided'
+          : (affine.runtimeStrideKind === 'parametric-stride' || affine.runtimeStrideKind === 'indirect-gather'
+            ? affine.runtimeStrideKind
+            : 'coalesced')));
 
     loops.push({
       id: `${name}#L${startLine}`,
@@ -1141,7 +1247,10 @@ export function parseCudaPreCompile(srcText, fileName = 'kernels.cu') {
         elemBytes,
         strideElems: effectiveStride,
         strideBytes: effectiveStride * elemBytes,
-        symbolicStride: false,
+        symbolicStride: affine.symbolicStride,
+        strideSymbol: affine.strideSymbol,
+        runtimeStrideKind: affine.runtimeStrideKind,
+        runtimeAlignContract: affine.runtimeAlignContract,
         dependency: 'none',
         restrict: true,
         sharedCols,

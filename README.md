@@ -4,12 +4,12 @@
 
 `mouselens` brings **Compiler Explorer + Nsight/perf + Before/After Optimization Diff** directly into the editor without leaving your code. It contrasts what a loop **mechanically implies before compilation** (`PRE`, 0 ms) against what the compiler **actually emitted** (`POST`: MSVC, Clang, GCC, CUDA `nvcc`), overlays real runtime profiler data (`.mouselens/overlay.json`), and tracks **Before/After Baseline Deltas** (`⚡ Δ 1×→8× · regs 54→36 · spill 24B→0B` / `⚠ REGRESSION`).
 
-## Key Capabilities (v0.5.0)
-- **Production C++/CUDA Readiness (`pre-ast.mjs` + Template Matrix + `.cuh` `__device__` Projection)**: Brace-balanced scanner handles arbitrary qualified/templated return types (`at::Tensor`, `ggml_tensor*`, `absl::StatusOr<...>`), export macros (`TORCH_API`, `C10_HOST_DEVICE`), `while` array loops, `__global__` & `__device__` CUDA kernels, `extern __shared__` & padded symbolic tiles (`[BM][BN + 1]`). Multi-template CUDA instantiations are ranked worst-first (`Specs:` table in Hover) so spilling specializations never hide behind clean ones, while `.cuh` `__device__` PTX `.loc` projection flags `fp64-trap`, `scalarized-load`, and exact `spillLines`.
-- **Prebuilt CMake Artifact Fast-Path (`<100ms`) & Disk Cache**: Auto-discovers CMake/Ninja/Bear `compile_commands.json` (plus `@response.rsp` & `.h/.hpp/.cuh` host TU borrowing), inspects fresh prebuilt `.cu.o`/`.o` artifacts via `cuobjdump`/`objdump -d -l` in `<100ms`, and caches compiled IR in `.mouselens/cache` (`sha256` 32-entry LRU) alongside async **MSVC**, **Clang**, **GCC**, and single-pass **CUDA `nvcc -ptx` + `ptxas -v`**.
-- **Semantic & Data-Contract Guardrails + Pin Baseline (Manual & Git HEAD)**: Classifies recommendations by safety (`Fix [local-safe]`, `Blocked [unsafe]`, `Tradeoff [data|fp|alias-contract]`, `Fix [align-contract]`), supports `// mouselens: intentional` pragmas, tracks Before/After deltas & contract drift (`⚠ verify-contract` / `✓ contract-safe`), and renders vertical ghost markers (`|`) on all 3 hardware baseline gauges.
-- **Smart Large-File Density Gating & Cursor-Focus Phase Lens**: `mouselens.lensDensity` (`"smart"` default) keeps 3,000+ line files readable by prioritizing cursor-scope, critical hotspots, and high-severity bottlenecks (`<= 14` badges) while keeping small files (`<= 12` loops) untouched, paired with `mouselens.phaseBadgesMode` (`"activeLoopOnly"`), 1-click Quick Fixes (`Ctrl+.`), and cursor-synced ASM/PTX highlighting.
-- **Standalone Multi-Version Profiler Overlays & Python Runtime Hover SVG**: Directly imports **Nsight Compute (`ncu` CSV)**, **Linux `perf`**, **PyTorch Kineto**, **`py-spy` Speedscope**, **Scalene 1.x/2.x**, and **`mousetrap --json`** into `.mouselens/overlay.json` with `schemaHealth` diagnostics, `±20`-line drift re-anchoring, and 3-axis Runtime Hover SVGs on `.py` and overlay lines.
+## Key Capabilities (v0.6.0)
+- **Zero-Touch Runtime Stride, PTX Provenance & 0ms What-If Toggle**: Linear affine subscript analyzer (`affine-stride.mjs`, `<0.3ms`) distinguishes `coalesced`, `definite-strided` (`in[tx * N + ty]` → `⚠ uncoalesced s=N`), `parametric-stride` (`in[tid * s]` → `? runtime-stride`), `indirect-gather` (`table[idx[i]]`), and `float4` symbolic-pitch `runtimeAlignContract`. Cross-checks PTX `%tid.x × %param` provenance, offers contract-safe `Hint [runtime-dispatch]` (`if (s == 1)` fast-path), and exposes 3 instant client-side What-If pills (`s=1 Contig` / `s=8 Strided` / `Scatter`) in Micro-Scope with zero recompilation.
+- **Production C++/CUDA Readiness (`pre-ast.mjs` + Template Matrix + `.cuh` `__device__` Projection)**: Brace-balanced `#ifdef`-safe scanner (`~27ms` on 12k LoC) handles arbitrary qualified/templated return types (`at::Tensor`, `ggml_tensor*`, `absl::StatusOr<...>`), constructors, `operator()`, export macros (`TORCH_API`, `C10_HOST_DEVICE`), `while` loops, `__global__` & `__device__` CUDA functions, `extern __shared__` & padded symbolic tiles (`[BM][BN + 1]`). Multi-template CUDA instantiations are ranked worst-first (`Specs:` table in Hover), while multi-caller `.cuh` `__device__` PTX `.loc` projection flags `fp64-trap`, `scalarized-load`, and exact `spillLines`.
+- **Prebuilt CMake Artifact Fast-Path (`<100ms`) & Disk Cache**: Auto-discovers CMake/Ninja/Bear `compile_commands.json` (plus `@response.rsp` & `.h/.hpp/.cuh` host TU borrowing), inspects fresh prebuilt `.cu.o`/`.o` artifacts via `cuobjdump`/`objdump -d -l` (x86 & ARM64) in `<100ms`, and caches compiled IR in `.mouselens/cache` (`sha256` 32-entry LRU with local `#include` invalidation) alongside async **MSVC**, **Clang**, **GCC**, and single-pass **CUDA `nvcc -ptx` + `ptxas -v`**.
+- **Semantic & Data-Contract Guardrails + Pin Baseline (Manual & Git HEAD)**: Classifies recommendations by safety (`Fix [local-safe]`, `Blocked [unsafe]`, `Tradeoff [data|fp|alias-contract]`, `Fix [align-contract]`, `Hint [runtime-dispatch]`), supports `// mouselens: intentional` pragmas, tracks Before/After deltas & contract drift (`⚠ verify-contract` / `✓ contract-safe`), and renders vertical ghost markers (`|`) on all 3 hardware baseline gauges.
+- **Standalone Hardware-Truth Profiler Overlays & Python Runtime Hover SVG**: Directly imports **Nsight Compute (`ncu --csv` & `--page source` excessive sectors)**, **Linux `perf` (`LLC-load-misses` / `L1-dcache-load-misses`)**, **PyTorch Kineto (non-contiguous `Input Strides` & hidden `aten::contiguous`)**, **`py-spy` Speedscope**, **Scalene 1.x/2.x**, and **`mousetrap --json`** into `.mouselens/overlay.json`, automatically promoting `? [runtime-stride]` lenses to measured hardware utilization.
 
 ## Architecture
 
@@ -18,7 +18,8 @@ mouselens/
 ├── packages/
 │   ├── core/               # Pure Node ESM engine (zero VS Code deps)
 │   │   ├── ir.mjs          # Hardware-Execution IR v0.3 (CPU SIMD + CUDA GPU SM)
-│   │   ├── pre-ast.mjs     # Mechanical C/C++ (multi-loop, 3D nest, AoS) & CUDA parser + line phases
+│   │   ├── affine-stride.mjs # Sub-ms linear affine subscript & runtime alignment geometry classifier
+│   │   ├── pre-ast.mjs     # Mechanical C/C++ (#ifdef-safe, O(N), ctor/operator()) & CUDA parser + line phases
 │   │   ├── compile-db.mjs  # compile_commands.json auto-discovery, @rsp & outputObjectPath extraction
 │   │   ├── artifact-fastpath.mjs # Prebuilt CMake .cu.o/.o fast-path (`cuobjdump` / `objdump -d -l`)
 │   │   ├── scope-filter.mjs # Smart large-file badge density gating (`smart` / `cursorFunctionOnly` / `all`)
@@ -49,7 +50,7 @@ mouselens/
 ## Quick Start
 
 ```bash
-# Run full test suite (50 tests: PRE AST, MSVC, Clang/GCC, CUDA nvcc, template matrix, .cuh __device__, fast-path/cache, llama.cpp hardening, density gating, contract guardrails, profilers, VSIX)
+# Run full test suite (55 tests: PRE AST, affine runtime-stride, PTX provenance, What-If, MSVC, Clang/GCC, CUDA nvcc, template matrix, .cuh __device__, fast-path/cache, llama.cpp hardening, density gating, contract guardrails, profilers, VSIX)
 npm test
 
 # Inspect CPU or CUDA kernels from the CLI
@@ -73,7 +74,7 @@ npm run serve:cuda
 npm run package:vsix
 
 # Install into your local VS Code
-code --install-extension dist/mouselens-vscode-0.5.1.vsix
+code --install-extension dist/mouselens-vscode-0.6.0.vsix
 ```
 
 - **Shortcuts & Commands**:

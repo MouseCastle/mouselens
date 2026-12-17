@@ -11,7 +11,9 @@ const LABEL_PREFIX = {
   CONTRACT_LAYOUT: 'Tradeoff [data-contract]',
   GUARD_PRECISION: 'Tradeoff [fp-contract]',
   GUARD_ALIAS: 'Tradeoff [alias-contract]',
-  GUARD_ALIGN: 'Fix [align-contract]'
+  GUARD_ALIGN: 'Fix [align-contract]',
+  GUARD_CONTRACT: 'Hint [runtime-dispatch]',
+  HINT_ALIGN: 'Hint [align-contract]'
 };
 
 function makeHint(safety, fields) {
@@ -98,6 +100,28 @@ export function computeFixHints({ pre, post, targetKind = 'cpu' } = {}) {
       }));
     }
 
+    if (primary === 'runtime-stride' || pre?.runtimeStrideKind === 'parametric-stride' || post?.ptxParametricStride) {
+      const sym = pre?.strideSymbol || 'stride';
+      hints.push(makeHint('GUARD_CONTRACT', {
+        id: 'runtime-stride-specialize',
+        severity: 'info',
+        title: `Specialize unit-stride fast-path for runtime stride '${sym}'`,
+        short: `Runtime stride '${sym}' — specialize a unit-stride fast-path \`if (${sym} == 1)\` for SIMD/128B coalescing while keeping the strided fallback`,
+        editKind: null
+      }));
+    }
+
+    if (pre?.runtimeAlignContract) {
+      const { pitchSym, alignBytes = 16 } = pre.runtimeAlignContract;
+      hints.push(makeHint('HINT_ALIGN', {
+        id: 'runtime-align-contract',
+        severity: 'info',
+        title: `Verify ${alignBytes}B runtime alignment for pitch '${pitchSym}'`,
+        short: `${alignBytes}B vector load with runtime pitch '${pitchSym}' — ensure base ptr & (${pitchSym} * elemBytes) are ${alignBytes}B-aligned at runtime or guard tail/unaligned rows`,
+        editKind: null
+      }));
+    }
+
     if (primary === 'uncoalesced' || ((pre?.strideElems || 1) > 1 && pre?.shape !== 'shared-tile')) {
       const s = post?.strideElems || pre?.strideElems || 2;
       const utilPct = Math.round((post?.sectorUtil ?? (1 / s)) * 100);
@@ -175,6 +199,28 @@ export function computeFixHints({ pre, post, targetKind = 'cpu' } = {}) {
         editKind: null
       }));
     }
+  }
+
+  if (primary === 'runtime-stride' || pre?.runtimeStrideKind === 'parametric-stride') {
+    const sym = pre?.strideSymbol || 'stride';
+    hints.push(makeHint('GUARD_CONTRACT', {
+      id: 'runtime-stride-specialize',
+      severity: 'info',
+      title: `Specialize unit-stride fast-path for runtime stride '${sym}'`,
+      short: `Runtime stride '${sym}' — specialize a unit-stride fast-path \`if (${sym} == 1)\` for SIMD/128B coalescing while keeping the strided fallback`,
+      editKind: null
+    }));
+  }
+
+  if (pre?.runtimeAlignContract) {
+    const { pitchSym, alignBytes = 16 } = pre.runtimeAlignContract;
+    hints.push(makeHint('HINT_ALIGN', {
+      id: 'runtime-align-contract',
+      severity: 'info',
+      title: `Verify ${alignBytes}B runtime alignment for pitch '${pitchSym}'`,
+      short: `${alignBytes}B vector load with runtime pitch '${pitchSym}' — ensure base ptr & (${pitchSym} * elemBytes) are ${alignBytes}B-aligned at runtime or guard tail/unaligned rows`,
+      editKind: null
+    }));
   }
 
   const spills = post?.bottleneck?.stackSpills ?? 0;

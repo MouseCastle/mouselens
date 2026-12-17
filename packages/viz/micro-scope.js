@@ -13,6 +13,14 @@
   const SCOPE_WIDTH = 396;
   const SCOPE_HEIGHT = 164;
 
+  function computeAssumedMemoryUtil(assumedStrideElems, elemBytes, lineBytes) {
+    const eb = Math.max(1, Number(elemBytes) || 4);
+    const lb = Math.max(eb, Number(lineBytes) || 64);
+    const elemsPerLine = Math.max(1, Math.floor(lb / eb));
+    const s = Math.max(1, Number(assumedStrideElems) || 1);
+    return Math.min(1, Math.max(1 / elemsPerLine, 1 / s));
+  }
+
   function readPalette(doc) {
     const cs = getComputedStyle(doc.documentElement);
     const g = (k, fb) => cs.getPropertyValue(k).trim() || fb;
@@ -35,7 +43,16 @@
 
   function drawMicroScope(canvas, state, simTime) {
     if (!canvas || !state || !state.pre) return;
-    const { pre, post = null, basePost = null, hardware = null, dirty = false, overlap = false } = state;
+    const {
+      pre,
+      post = null,
+      basePost = null,
+      hardware = null,
+      dirty = false,
+      overlap = false,
+      assumedStrideElems = null,
+      measuredUtil = null
+    } = state;
     const targetKind = state.targetKind || (state.loop && state.loop.targetKind) || (pre.shape === 'gpu-map' || pre.shape === 'shared-tile' ? 'gpu' : 'cpu');
     const C = readPalette(canvas.ownerDocument || document);
 
@@ -152,7 +169,12 @@
 
       const bn = post.bottleneck || { primary: 'mem-bw', arithIntensity: 0.1 };
       const bankWay = post.bankConflictWay || 1;
-      const sectorUtil = post.sectorUtil != null ? post.sectorUtil : 1;
+      const baseSectorUtil = post.sectorUtil != null ? post.sectorUtil : 1;
+      const sectorUtil = measuredUtil != null
+        ? Math.min(1, Math.max(0.03125, Number(measuredUtil)))
+        : (assumedStrideElems != null
+          ? computeAssumedMemoryUtil(assumedStrideElems, pre.elemBytes || 4, 128)
+          : baseSectorUtil);
       const activeLanes = post.activeLanes != null ? post.activeLanes : 32;
       const isDiv = bn.primary === 'warp-divergence';
       const isStrided = sectorUtil < 0.5;
@@ -165,13 +187,16 @@
       const phase = tb - Math.floor(tb);
       const pulse = Math.sin(phase * Math.PI);
 
+      const whatIfSuffix = measuredUtil != null
+        ? ' [measured]'
+        : (assumedStrideElems != null ? ' [what-if s=' + assumedStrideElems + ']' : '');
       const costLabel = isBank
         ? (bankWay > 1 ? bankWay + '-way serial on Bank 0  (baseline: 1-way)' : '1-way conflict-free across 32 banks  (baseline: 1-way)')
         : (isStrided
-          ? 'tx ' + (beat + 1) + '/8 sectors for 1 warp  (baseline: 1× tx)'
+          ? 'tx ' + (beat + 1) + '/' + Math.max(2, Math.round(1 / Math.max(0.03125, sectorUtil))) + ' sectors for 1 warp' + whatIfSuffix
           : (isDiv
             ? 'pass ' + (beat + 1) + '/2 serialized  (baseline: 1× pass)'
-            : '1× 128B sector · 32/32 threads  (baseline: 1× tx)'));
+            : '1× 128B sector · 32/32 threads' + (whatIfSuffix || '  (baseline: 1× tx)')));
       ctx.fillStyle = (isStrided || isDiv || (isBank && bankWay > 1)) ? C.orange : C.teal;
       ctx.fillText(costLabel, lx, 11);
 
@@ -285,7 +310,8 @@
     const isaLabel = (hardware && hardware.isaLabel) || (hwRegBits >= 512 ? 'AVX-512' : (hwRegBits <= 128 ? 'NEON' : 'AVX2'));
     const is2D = pre.dims === 2;
     const isMap = pre.shape === 'map';
-    const stride = dirty ? pre.strideElems : (post ? post.strideElems : pre.strideElems);
+    const rawStride = dirty ? pre.strideElems : (post ? post.strideElems : pre.strideElems);
+    const stride = assumedStrideElems != null ? Math.max(1, Number(assumedStrideElems)) : rawStride;
     const effLanes = dirty ? 1 : (post ? ((post.guardBranches > 0 && overlap) ? 1 : post.lanes) : 1);
     const bn = (!dirty && post && post.bottleneck) ? post.bottleneck : { primary: 'mem-bw', arithIntensity: 0.25, gatherScatterOps: 0 };
     const isGather = !dirty && bn.primary === 'gather-scatter';
@@ -438,7 +464,12 @@
 
     // Bottom 3-Axis Hardware Peak Baseline Gauges (CPU POST + optional Before Ghost Markers)
     if (!dirty && post) {
-      const cacheUtil = post.cacheUtil != null ? post.cacheUtil : 1;
+      const baseUtil = post.cacheUtil != null ? post.cacheUtil : 1;
+      const cacheUtil = measuredUtil != null
+        ? Math.min(1, Math.max(0.0625, Number(measuredUtil)))
+        : (assumedStrideElems != null
+          ? computeAssumedMemoryUtil(assumedStrideElems, elemBytes, 64)
+          : baseUtil);
       const ai = bn.arithIntensity != null ? bn.arithIntensity : 0.25;
       const cleanEff = isGather ? Math.max(0.08, 1 / (1 + (bn.gatherScatterOps || 0) / 4)) : Math.min(1, ai / 1.5);
       let baseCacheUtil = null, baseSimdFrac = null, baseCleanEff = null;
@@ -480,5 +511,5 @@
     }
   }
 
-  return { SCOPE_WIDTH, SCOPE_HEIGHT, drawMicroScope };
+  return { SCOPE_WIDTH, SCOPE_HEIGHT, computeAssumedMemoryUtil, drawMicroScope };
 });

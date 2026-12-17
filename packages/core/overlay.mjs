@@ -40,7 +40,11 @@ export function loadOverlay(overlayPath) {
           tag: String(e.tag || '').trim(),
           detail: String(e.detail || '').trim(),
           func: String(e.func || '').trim(),
-          code: String(e.code || '').trim()
+          code: String(e.code || '').trim(),
+          runtimeUncoalesced: Boolean(e.runtimeUncoalesced),
+          measuredSectorsPerReq: Number.isFinite(Number(e.measuredSectorsPerReq)) ? Number(e.measuredSectorsPerReq) : null,
+          runtimeCacheMiss: Boolean(e.runtimeCacheMiss),
+          nonContiguousView: Boolean(e.nonContiguousView)
         };
       });
     return {

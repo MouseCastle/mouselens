@@ -363,6 +363,20 @@ async function activate(context) {
       densityStatusItem.hide();
     }
 
+    function computeMeasuredUtilFromOverlay(ov) {
+      if (!ov) return null;
+      if (ov.runtimeUncoalesced) {
+        if (ov.measuredSectorsPerReq && ov.measuredSectorsPerReq > 0) {
+          return Math.min(1, Math.max(0.03125, 4 / ov.measuredSectorsPerReq));
+        }
+        return 0.125;
+      }
+      if (ov.runtimeCacheMiss) {
+        return Math.min(0.5, Math.max(0.0625, 1 - Math.min(90, ov.pctTime || 50) / 100));
+      }
+      return null;
+    }
+
     for (const loop of loopsToRender) {
       const st = resolveLoopState(entry, loop);
       const lnIdx = Math.max(0, Math.min(loop.source.innerLoopLine - 1, editor.document.lineCount - 1));
@@ -370,8 +384,12 @@ async function activate(context) {
       const lineLen = editor.document.lineAt(lnIdx).text.length;
       const range = new vscode.Range(lnIdx, lineLen, lnIdx, lineLen);
       const ov = overlay ? core.matchOverlayForLine(overlay, editor.document.fileName, lnIdx + 1, wsRoot, docText) : null;
+      const rtKind = st.pre?.runtimeStrideKind || st.post?.runtimeStrideKind || 'unit';
+      const isRuntimeAmbiguous = rtKind === 'parametric-stride' || rtKind === 'indirect-gather';
+      const hasMeasuredRuntime = Boolean(ov && (ov.runtimeUncoalesced || ov.runtimeCacheMiss));
+      const measuredUtil = computeMeasuredUtilFromOverlay(ov);
 
-      if (ov && !ov.critical) {
+      if (ov && !ov.critical && !hasMeasuredRuntime) {
         offCritRanges.push({ range, renderOptions: { after: { contentText: core.formatOverlayBadge(ov) } } });
       } else if (st.dirty || !st.post) {
         const ovPrefix = ov ? `${core.formatOverlayBadge(ov)} · ` : '';
@@ -390,21 +408,32 @@ async function activate(context) {
           ? `${ovPrefix}ℹ ${st.post.activeLanes}/32w · ${st.post.registers}r · [strided:intentional · mem ${Math.round((st.post.sectorUtil ?? 1) * 100)}%]${pinTag}`
           : `${ovPrefix}ℹ ${st.post.lanes}× · ${st.post.stepBytes}B · [strided:intentional · mem ${Math.round((st.post.cacheUtil ?? 1) * 100)}%]${pinTag}`;
         infoRanges.push({ range, renderOptions: { after: { contentText: txt } } });
+      } else if (isRuntimeAmbiguous && !hasMeasuredRuntime) {
+        const pinTag = st.hasBaseline ? (st.baselineSource === 'git-head' ? ' · 📌HEAD' : ' · 📌') : '';
+        const ovPrefix = ov ? `${core.formatOverlayBadge(ov)} · ` : '';
+        const sym = st.pre?.strideSymbol || 's';
+        const rtTag = rtKind === 'indirect-gather' ? `runtime-gather:${sym}` : `runtime-stride:${sym}`;
+        const txt = st.targetKind === 'gpu'
+          ? `${ovPrefix}? ${st.post.activeLanes}/32w · ${st.post.registers}r · [${rtTag}]${pinTag}`
+          : `${ovPrefix}? ${st.post.lanes}× · ${st.post.vecCode} · [${rtTag} · assume s=1|s>1]${pinTag}`;
+        infoRanges.push({ range, renderOptions: { after: { contentText: txt } } });
       } else if (st.targetKind === 'gpu') {
-        const bn = st.post.bottleneck ? st.post.bottleneck.primary : 'mem-bw';
+        const bn = hasMeasuredRuntime ? 'uncoalesced:measured' : (st.post.bottleneck ? st.post.bottleneck.primary : 'mem-bw');
         const pinTag = st.hasBaseline ? (st.baselineSource === 'git-head' ? ' · 📌HEAD' : ' · 📌') : '';
         const tcTag = st.post.usesTensorCore ? ' · TC' : '';
+        const memTag = measuredUtil != null ? ` · mem ${Math.round(measuredUtil * 100)}%` : '';
         const ovPrefix = ov ? `${core.formatOverlayBadge(ov)} · ` : '';
-        const txt = `${ovPrefix}${isBadBottleneck(bn) ? '⚠' : '⚡'} ${st.post.activeLanes}/32w · ${st.post.registers}r${tcTag} · [${bn}]${pinTag}`;
+        const txt = `${ovPrefix}${isBadBottleneck(bn) ? '⚠' : '⚡'} ${st.post.activeLanes}/32w · ${st.post.registers}r${tcTag}${memTag} · [${bn}]${pinTag}`;
         (ov ? critRanges : (isBadBottleneck(bn) ? warnRanges : okRanges)).push({ range, renderOptions: { after: { contentText: txt } } });
       } else {
-        const bn = st.post.bottleneck ? st.post.bottleneck.primary : '';
+        const bn = hasMeasuredRuntime ? 'cache-miss:measured' : (st.post.bottleneck ? st.post.bottleneck.primary : '');
         const idealLanes = core.computeIdealLanes(st.hardware, st.pre.elemBytes || 4);
-        const bad = st.post.lanes < idealLanes || isBadBottleneck(bn);
+        const bad = hasMeasuredRuntime || st.post.lanes < idealLanes || isBadBottleneck(bn);
         const pinTag = st.hasBaseline ? (st.baselineSource === 'git-head' ? ' · 📌HEAD' : ' · 📌') : '';
+        const memTag = measuredUtil != null ? ` · mem ${Math.round(measuredUtil * 100)}%` : '';
         const ovPrefix = ov ? `${core.formatOverlayBadge(ov)} · ` : '';
         const txt = bad
-          ? `${ovPrefix}⚠ ${st.post.lanes}× · ${st.post.stepBytes}B · ${st.post.vecCode}${st.post.vecReason ? ':' + st.post.vecReason : ''} · [${bn}]${pinTag}`
+          ? `${ovPrefix}⚠ ${st.post.lanes}× · ${st.post.stepBytes}B · ${st.post.vecCode}${st.post.vecReason ? ':' + st.post.vecReason : ''}${memTag} · [${bn}]${pinTag}`
           : `${ovPrefix}⚡ ${st.post.lanes}× · ${st.post.stepBytes}B · ${st.post.vecCode} · [${bn}]${pinTag}`;
         (ov ? critRanges : (bad ? warnRanges : okRanges)).push({ range, renderOptions: { after: { contentText: txt } } });
       }
@@ -450,11 +479,30 @@ async function activate(context) {
     editor.setDecorations(phaseWarnDeco, phaseWarnRanges);
   }
 
+  function resolveOverlayMeasuredUtil(ov) {
+    if (!ov) return null;
+    if (ov.runtimeUncoalesced) {
+      return ov.measuredSectorsPerReq > 0 ? Math.min(1, Math.max(0.03125, 4 / ov.measuredSectorsPerReq)) : 0.125;
+    }
+    if (ov.runtimeCacheMiss) {
+      return Math.min(0.5, Math.max(0.0625, 1 - Math.min(90, ov.pctTime || 50) / 100));
+    }
+    return null;
+  }
+
   function pushToScopeWebview(editor) {
     if (!scopeWebview || !editor || !isSupportedDoc(editor.document)) return;
     const ln = editor.selection.active.line + 1;
     const st = findLoopAtLine(editor.document, ln);
-    scopeWebview.postMessage({ type: 'state', profile: activeProfile, cursorLine: ln, state: st });
+    let measuredUtil = null;
+    if (st) {
+      const ovCtx = getOverlayForDoc(editor.document);
+      const ov = ovCtx && ovCtx.overlay
+        ? core.matchOverlayForLine(ovCtx.overlay, editor.document.fileName, st.loop?.source?.innerLoopLine || ln, ovCtx.root, editor.document.getText())
+        : null;
+      measuredUtil = resolveOverlayMeasuredUtil(ov);
+    }
+    scopeWebview.postMessage({ type: 'state', profile: activeProfile, cursorLine: ln, state: st ? { ...st, measuredUtil } : null });
   }
 
   // 1. Hover Provider (C/C++/CUDA + Python Runtime Overlay Hover SVG)
@@ -505,7 +553,8 @@ async function activate(context) {
           hardware: st.hardware,
           dirty: st.dirty,
           dark: isDark,
-          targetKind: st.targetKind
+          targetKind: st.targetKind,
+          measuredUtil: resolveOverlayMeasuredUtil(ovEntry)
         });
 
         const md = new vscode.MarkdownString();
@@ -629,6 +678,9 @@ async function activate(context) {
         .fc { padding:1px 5px; border-radius:3px; background:var(--soft); }
         .fc.stale { background:var(--orange-fill); color:var(--orange); }
         .fc.ok { background:var(--teal-fill); color:var(--teal); }
+        .whatif { display:none; align-items:center; gap:4px; margin-bottom:6px; font-size:10px; }
+        .whatif.show { display:flex; }
+        .whatif span { color:var(--muted); font-weight:700; }
         canvas { width:100%; max-width:396px; height:164px; display:block; }
         pre.asm { display:none; margin:8px 0 0; padding:6px 8px; background:var(--soft); border:1px solid var(--hair); border-radius:5px; font:10px/1.42 ui-monospace,monospace; overflow:auto; max-height:190px; }
         pre.asm.open { display:block; }
@@ -646,6 +698,12 @@ async function activate(context) {
           </div>
         </div>
         <div class="facts" id="facts"></div>
+        <div class="whatif" id="whatifBar">
+          <span>What-If:</span>
+          <button data-s="1">s=1 Contig</button>
+          <button data-s="8">s=8 Strided</button>
+          <button data-s="16">Scatter</button>
+        </div>
         <canvas id="cv" width="396" height="164"></canvas>
         <pre class="asm" id="asmBox"></pre>
         <script>${vizJs}</script>
@@ -659,7 +717,9 @@ async function activate(context) {
           const asmBtn = document.getElementById('asmBtn');
           const cBtn = document.getElementById('cBtn');
           const asmBox = document.getElementById('asmBox');
-          let curState = null, curProfile = 'precise', curLine = 0, showAsm = false, overlap = false;
+          const whatifBar = document.getElementById('whatifBar');
+          const whatifBtns = Array.from(whatifBar.querySelectorAll('button[data-s]'));
+          let curState = null, curProfile = 'precise', curLine = 0, showAsm = false, overlap = false, assumedStride = null;
           let raf = null, simT = 0, lastT = 0, lastD = 0;
 
           function renderAsmBox(post) {
@@ -684,6 +744,15 @@ async function activate(context) {
           profBtn.addEventListener('click', () => vscodeApi.postMessage({ type: 'toggleProfile' }));
           aliasBtn.addEventListener('click', () => { overlap = !overlap; simT = 0; syncUi(); });
           asmBtn.addEventListener('click', () => { showAsm = !showAsm; syncUi(); });
+          whatifBtns.forEach(btn => {
+            btn.addEventListener('click', () => {
+              const s = parseInt(btn.getAttribute('data-s'), 10);
+              assumedStride = (assumedStride === s) ? null : s;
+              simT = 0;
+              syncUi();
+              if (curState) window.MouseLensScope.drawMicroScope(cv, { ...curState, overlap, assumedStrideElems: assumedStride }, simT);
+            });
+          });
 
           function esc(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
           function isBad(p) { return p && p !== 'mem-bw' && p !== 'compute'; }
@@ -700,11 +769,16 @@ async function activate(context) {
               facts.innerHTML = '';
               aliasBtn.style.display = 'none';
               asmBtn.style.display = 'none';
+              whatifBar.classList.remove('show');
               asmBox.classList.remove('open');
               cBtn.classList.remove('cta');
               return;
             }
             const { pre, post, dirty } = curState;
+            const rtKind = (pre && pre.runtimeStrideKind) || (post && post.runtimeStrideKind) || 'unit';
+            const showWhatIf = (rtKind === 'parametric-stride' || rtKind === 'indirect-gather') && curState.measuredUtil == null;
+            whatifBar.classList.toggle('show', showWhatIf);
+            whatifBtns.forEach(btn => btn.classList.toggle('on', parseInt(btn.getAttribute('data-s'), 10) === assumedStride));
             cBtn.classList.toggle('cta', dirty || !post);
             if (dirty || !post) {
               hdr.textContent = 'PRE · ' + pre.shape + (pre.dims === 2 ? ' 2D-' + pre.layoutOrder : ' s' + pre.strideElems);
@@ -742,7 +816,7 @@ async function activate(context) {
               curLine = e.data.cursorLine || 0;
               const prevId = curState ? curState.id : null;
               curState = e.data.state;
-              if (!curState || curState.id !== prevId) { simT = 0; overlap = false; }
+              if (!curState || curState.id !== prevId) { simT = 0; overlap = false; assumedStride = null; }
               syncUi();
               if (curState && !raf) { lastT = 0; lastD = 0; raf = requestAnimationFrame(tick); }
             }
@@ -753,7 +827,7 @@ async function activate(context) {
             simT += Math.min(0.06, (ts - lastT) / 1000); lastT = ts;
             if (ts - lastD >= 33) {
               lastD = ts;
-              window.MouseLensScope.drawMicroScope(cv, { ...curState, overlap }, simT);
+              window.MouseLensScope.drawMicroScope(cv, { ...curState, overlap, assumedStrideElems: assumedStride }, simT);
             }
             raf = requestAnimationFrame(tick);
           }

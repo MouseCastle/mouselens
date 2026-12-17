@@ -59,7 +59,13 @@ import {
   parseMousetrapReport,
   importProfilerReport
 } from '../packages/core/index.mjs';
-import { renderHoverSvg, renderHoverSvgDataUri, renderOverlayHoverSvg, renderOverlayHoverSvgDataUri } from '../packages/viz/micro-svg.mjs';
+import {
+  renderHoverSvg,
+  renderHoverSvgDataUri,
+  renderOverlayHoverSvg,
+  renderOverlayHoverSvgDataUri,
+  computeAssumedMemoryUtil
+} from '../packages/viz/micro-svg.mjs';
 import { startServer } from '../packages/cli/mouselens.mjs';
 import { buildVsix } from '../scripts/package-vsix.mjs';
 
@@ -1967,5 +1973,214 @@ describe('mouselens v0.5.1 · Real-World llama.cpp (ggml) & CMake Hardening Suit
     const postCaller1 = matchCudaKernelPost(devLoop, { ptxBlocks: ptxBlocksCaller1Only, ptxasMap, arch: 'sm_86', compiler: 'nvcc sm_86' });
     assert.ok(postCaller1.asmLines.length >= 2, `Expected act.cuh asmLines after 70 prelude insns, got ${postCaller1.asmLines.length}`);
     assert.ok(postCaller1.asmLines.every(a => a.srcLine >= 2 && a.srcLine <= 5));
+  });
+});
+
+describe('mouselens v0.6.0 · Zero-Touch Runtime Stride, Provenance, What-If & Hardware Overlays Suite', () => {
+  it('classifies affine subscripts (<1ms): unit coalesced, definite-strided, parametric-stride, indirect-gather, and float4 align-contract', () => {
+    const cuSrc = [
+      '__global__ void coalesced_2d(const float* in, float* out, int N) {',
+      '  int tx = threadIdx.x; int ty = threadIdx.y;',
+      '  out[ty * N + tx] = in[ty * N + tx] * 2.0f;',
+      '}',
+      '__global__ void transpose_strided(const float* in, float* out, int N) {',
+      '  int tx = threadIdx.x; int ty = threadIdx.y;',
+      '  out[ty * N + tx] = in[tx * N + ty];',
+      '}',
+      '__global__ void parametric_kern(const float* in, float* out, int s) {',
+      '  int tid = blockIdx.x * blockDim.x + threadIdx.x;',
+      '  out[tid] = in[tid * s];',
+      '}',
+      '__global__ void gather_kern(const float* table, const int* idx, float* out) {',
+      '  int tid = blockIdx.x * blockDim.x + threadIdx.x;',
+      '  out[tid] = table[idx[tid]];',
+      '}',
+      '__global__ void vec4_pitch_kern(const float* in, float4* out, int lda) {',
+      '  int tx = threadIdx.x; int row = blockIdx.x;',
+      '  out[row * lda + tx] = reinterpret_cast<const float4*>(in)[row * lda + tx];',
+      '}'
+    ].join('\n');
+
+    const t0 = performance.now();
+    const pre = analyzePre(cuSrc, { fileName: 'runtime_stride.cu' });
+    const elapsedMs = performance.now() - t0;
+    assert.ok(elapsedMs < 20, `Expected fast affine scan, took ${elapsedMs.toFixed(2)}ms`);
+    assert.equal(pre.loops.length, 5);
+
+    const kCoalesced = pre.loops.find(l => l.fnName === 'coalesced_2d');
+    assert.equal(kCoalesced.preCompile.runtimeStrideKind, 'unit');
+    assert.equal(kCoalesced.preCompile.layoutOrder, 'coalesced');
+    assert.ok(kCoalesced.phases.some(p => /coalesced/.test(p.label)));
+
+    const kStrided = pre.loops.find(l => l.fnName === 'transpose_strided');
+    assert.equal(kStrided.preCompile.runtimeStrideKind, 'definite-strided');
+    assert.equal(kStrided.preCompile.strideSymbol, 'N');
+    assert.ok(kStrided.preCompile.strideElems >= 8);
+    assert.equal(kStrided.preCompile.layoutOrder, 'strided');
+    assert.ok(kStrided.phases.some(p => /uncoalesced s=N/.test(p.label) && p.warn === true));
+    assert.equal(kStrided.phases.some(p => /gmem coalesced/.test(p.label)), false, 'definite-strided line must NEVER be labeled coalesced');
+
+    const kParam = pre.loops.find(l => l.fnName === 'parametric_kern');
+    assert.equal(kParam.preCompile.runtimeStrideKind, 'parametric-stride');
+    assert.equal(kParam.preCompile.strideSymbol, 's');
+    assert.ok(kParam.phases.some(p => /\? runtime-stride \(s\)/.test(p.label) && p.warn === false));
+
+    const kGather = pre.loops.find(l => l.fnName === 'gather_kern');
+    assert.equal(kGather.preCompile.runtimeStrideKind, 'indirect-gather');
+    assert.ok(kGather.phases.some(p => /\? runtime-gather \(idx\[\.\.\]/.test(p.label) && p.warn === false));
+
+    const kVec4 = pre.loops.find(l => l.fnName === 'vec4_pitch_kern');
+    assert.deepEqual(kVec4.preCompile.runtimeAlignContract, { pitchSym: 'lda', alignBytes: 16 });
+    const alignFixes = computeFixHints({ pre: kVec4.preCompile, post: { bottleneck: { primary: 'mem-bw' } }, targetKind: 'gpu' });
+    const alignHint = alignFixes.find(f => f.id === 'runtime-align-contract');
+    assert.ok(alignHint, 'Expected runtime-align-contract hint for float4 + symbolic lda');
+    assert.equal(alignHint.labelPrefix, 'Hint [align-contract]');
+
+    // CPU parametric stride & indirect gather
+    const cpuSrc = [
+      'void cpu_param(const float* __restrict x, float* __restrict y, int n, int step) {',
+      '  for (int i = 0; i < n; ++i) y[i] = x[i * step];',
+      '}',
+      'void cpu_gather(const float* __restrict tbl, const int* __restrict idx, float* __restrict y, int n) {',
+      '  for (int i = 0; i < n; ++i) y[i] = tbl[idx[i]];',
+      '}'
+    ].join('\n');
+    const cpuPre = analyzePre(cpuSrc, { fileName: 'cpu_rt.cpp' });
+    assert.equal(cpuPre.loops[0].preCompile.runtimeStrideKind, 'parametric-stride');
+    assert.equal(cpuPre.loops[0].preCompile.strideSymbol, 'step');
+    assert.equal(cpuPre.loops[1].preCompile.runtimeStrideKind, 'indirect-gather');
+  });
+
+  it('tracks PTX %tid.x * %param taint provenance -> runtime-stride & Hint [runtime-dispatch] without false positives on coalesced PTX', () => {
+    const ptxStrided = [
+      '.file 1 "rt.cu"',
+      '.visible .entry strided_rt(.param .u64 p_in, .param .u32 p_s) {',
+      '  .loc 1 3 1',
+      '  ld.param.u64 %rd1, [p_in];',
+      '  ld.param.u32 %r_s, [p_s];',
+      '  mov.u32 %r_tx, %tid.x;',
+      '  mov.u32 %r_bx, %ctaid.x;',
+      '  mov.u32 %r_bd, %ntid.x;',
+      '  mad.lo.s32 %r_tid, %r_bx, %r_bd, %r_tx;',
+      '  mul.lo.s32 %r_idx, %r_tid, %r_s;',
+      '  mul.wide.s32 %rd2, %r_idx, 4;',
+      '  add.s64 %rd3, %rd1, %rd2;',
+      '  ld.global.f32 %f1, [%rd3];',
+      '}',
+      '.visible .entry coalesced_rt(.param .u64 p_in, .param .u32 p_n) {',
+      '  .loc 1 10 1',
+      '  ld.param.u64 %rd1, [p_in];',
+      '  ld.param.u32 %r_n, [p_n];',
+      '  mov.u32 %r_tx, %tid.x;',
+      '  mov.u32 %r_ty, %tid.y;',
+      '  mul.lo.s32 %r_row, %r_ty, %r_n;',
+      '  add.s32 %r_idx, %r_row, %r_tx;',
+      '  mul.wide.s32 %rd2, %r_idx, 4;',
+      '  add.s64 %rd3, %rd1, %rd2;',
+      '  ld.global.f32 %f1, [%rd3];',
+      '}'
+    ].join('\n');
+
+    const ptxBlocks = parsePtxEntries(ptxStrided, 'rt.cu');
+    assert.equal(ptxBlocks.get('strided_rt').ptxParametricStride, true);
+    assert.equal(ptxBlocks.get('coalesced_rt').ptxParametricStride, false, 'Coalesced row*N + tx must NOT trigger ptxParametricStride');
+
+    const ptxasMap = new Map([
+      ['strided_rt', { registers: 20, spillStores: 0, spillLoads: 0, smemBytes: 0 }],
+      ['coalesced_rt', { registers: 20, spillStores: 0, spillLoads: 0, smemBytes: 0 }]
+    ]);
+    const loop = {
+      fnName: 'strided_rt',
+      source: { fnLines: [1, 5], loopLines: [1, 5], innerLoopLine: 1 },
+      preCompile: { cudaRole: 'global', elemBytes: 4, strideElems: 1, bankConflictWay: 1, hasBranch: false, strideSymbol: 's', runtimeStrideKind: 'parametric-stride' }
+    };
+    const post = matchCudaKernelPost(loop, { ptxBlocks, ptxasMap, arch: 'sm_86', compiler: 'nvcc sm_86' });
+    assert.equal(post.ptxParametricStride, true);
+    assert.equal(post.bottleneck.primary, 'runtime-stride');
+
+    const fixes = computeFixHints({ pre: loop.preCompile, post, targetKind: 'gpu' });
+    const dispatchHint = fixes.find(f => f.id === 'runtime-stride-specialize');
+    assert.ok(dispatchHint, 'Expected runtime-stride-specialize hint');
+    assert.equal(dispatchHint.labelPrefix, 'Hint [runtime-dispatch]');
+    assert.match(dispatchHint.short, /if \(s == 1\)/);
+  });
+
+  it('recomputes memory utilization in <1ms via assumedStrideElems What-If toggle (s=1 -> 100%, s=8 -> 12.5%)', () => {
+    assert.equal(computeAssumedMemoryUtil(1, 4, 64), 1);
+    assert.equal(computeAssumedMemoryUtil(8, 4, 64), 0.125);
+    assert.equal(computeAssumedMemoryUtil(16, 4, 128), 0.0625);
+
+    const cpuPre = { shape: 'map', dims: 1, strideElems: 1, strideBytes: 4, elemBytes: 4, runtimeStrideKind: 'parametric-stride', strideSymbol: 'step' };
+    const cpuPost = { lanes: 1, regBits: 32, cacheUtil: 1.0, strideElems: 1, stepBytes: 4, bottleneck: { primary: 'mem-bw', arithIntensity: 0.25 } };
+    const svgS1 = renderHoverSvg({ pre: cpuPre, post: cpuPost, hardware: TARGET_PROFILES['cpu-x86-avx2'], assumedStrideElems: 1 });
+    const svgS8 = renderHoverSvg({ pre: cpuPre, post: cpuPost, hardware: TARGET_PROFILES['cpu-x86-avx2'], assumedStrideElems: 8 });
+    assert.match(svgS1, /100% \(s1\)/);
+    assert.match(svgS8, /12\.5% \(s8\)/);
+
+    const gpuPre = { shape: 'gpu-map', dims: 1, strideElems: 1, strideBytes: 4, elemBytes: 4, runtimeStrideKind: 'parametric-stride', strideSymbol: 's' };
+    const gpuPost = { activeLanes: 32, sectorUtil: 1.0, bankConflictWay: 1, bottleneck: { primary: 'runtime-stride', arithIntensity: 0.25 } };
+    const gpuS1 = renderHoverSvg({ pre: gpuPre, post: gpuPost, targetKind: 'gpu', assumedStrideElems: 1 });
+    const gpuS8 = renderHoverSvg({ pre: gpuPre, post: gpuPost, targetKind: 'gpu', assumedStrideElems: 8 });
+    assert.match(gpuS1, /100% \(1x tx\)/);
+    assert.match(gpuS8, /13% \(8x tx\)/);
+  });
+
+  it('extracts NCU global load sectors/req (runtimeUncoalesced) and parses ncu --csv --page source line-exact excessive sectors', () => {
+    const ncuKernelCsv = [
+      '"ID","Kernel Name","Metric Name","Metric Unit","Metric Value"',
+      '"0","strided_copy(float*, float*, int)","gpu__time_duration.sum","us","420"',
+      '"0","strided_copy(float*, float*, int)","l1tex__average_t_sectors_per_request_pipe_lsu_mem_global_op_ld.ratio","sector/request","16.4"',
+      '"0","strided_copy(float*, float*, int)","gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed","%","78.0"'
+    ].join('\n');
+    const kOv = importProfilerReport(ncuKernelCsv, { filePath: 'ncu_coal.csv', defaultFile: 'rt.cu' });
+    assert.equal(kOv.source, 'ncu');
+    assert.equal(kOv.schemaHealth.status, 'ok');
+    assert.equal(kOv.entries[0].runtimeUncoalesced, true);
+    assert.equal(kOv.entries[0].measuredSectorsPerReq, 16.4);
+    assert.match(kOv.entries[0].tag, /uncoalesced 16\.4 sect\/req/);
+
+    const ncuSourceCsv = [
+      '"Source File","Line","Source","L2 Theoretical Sectors Global","L2 Theoretical Sectors Global Excessive"',
+      '"kernels/attn.cu","42","float v = in[tid * s];","102400","76800"',
+      '"kernels/attn.cu","43","out[tid] = v;","25600","0"'
+    ].join('\n');
+    const srcOv = importProfilerReport(ncuSourceCsv, { filePath: 'ncu_source.csv' });
+    assert.equal(srcOv.source, 'ncu-source');
+    assert.equal(srcOv.schemaHealth.status, 'ok');
+    assert.equal(srcOv.entries.length, 1, 'Only line with excessive sectors should be flagged');
+    assert.equal(srcOv.entries[0].file, 'kernels/attn.cu');
+    assert.equal(srcOv.entries[0].line, 42);
+    assert.equal(srcOv.entries[0].runtimeUncoalesced, true);
+    assert.match(srcOv.entries[0].tag, /uncoalesced/);
+  });
+
+  it('recognizes perf LLC-load-misses event headers and flags Kineto non-contiguous Input Strides & hidden aten::contiguous copies', () => {
+    const perfLlc = [
+      "# Samples: 4K of event 'LLC-load-misses'",
+      '# Event count (approx.): 1200000',
+      '  54.20%  ops.cpp:118  [.] gather_rows',
+      '   2.10%  ops.cpp:42   [.] copy_linear'
+    ].join('\n');
+    const perfOv = parsePerfReport(perfLlc);
+    assert.equal(perfOv.schemaHealth.status, 'ok');
+    assert.equal(perfOv.entries.length, 2);
+    assert.equal(perfOv.entries[0].runtimeCacheMiss, true);
+    assert.match(perfOv.entries[0].tag, /LLC-miss 54\.2%/);
+
+    const kinetoNonContig = {
+      traceEvents: [
+        { ph: 'X', cat: 'python_function', name: '/app/model.py(77): proj_step', ts: 100, dur: 1000, tid: 1 },
+        { ph: 'X', cat: 'cpu_op', name: 'aten::mm', ts: 120, dur: 200, tid: 1, args: { 'Input Strides': [[1, 128], [128, 1]] } },
+        { ph: 'X', cat: 'cpu_op', name: 'aten::contiguous', ts: 350, dur: 300, tid: 1, args: {} }
+      ]
+    };
+    const kOv = importProfilerReport(kinetoNonContig, { filePath: 'kineto_nc.json' });
+    assert.equal(kOv.source, 'kineto');
+    assert.equal(kOv.schemaHealth.status, 'ok');
+    assert.equal(kOv.entries.length, 1);
+    assert.equal(kOv.entries[0].line, 77);
+    assert.equal(kOv.entries[0].nonContiguousView, true);
+    assert.equal(kOv.entries[0].critical, true);
+    assert.match(kOv.entries[0].tag, /non-contiguous view -> \.contiguous\(\) copy/);
   });
 });
