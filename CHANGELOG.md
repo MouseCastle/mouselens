@@ -4,6 +4,13 @@ All notable changes to `mouselens` are documented here.
 Package versions (`package.json` & `packages/vscode/package.json`) follow Lockstep SemVer (`0.MINOR.PATCH` pre-1.0).
 `IR_SCHEMA_VERSION` (`packages/core/ir.mjs`) is bumped independently only when the IR schema contract changes.
 
+## [0.8.1] - 2026-12-17
+- **Adversarial Edge-Case Micro-Hardening (`scope-filter.mjs`, `pre-ast.mjs`, `importers.mjs`)**:
+  - **Preserve Cursor-Selected Guarded Loop (`scope-filter.mjs`)**: Applied the `-600` `observability-guarded` penalty only when `!onCursorLoop` so placing the cursor directly on a guarded debug loop in a large file (`> maxBadges`) keeps its `+1000` priority above sibling `compute` loops (`750`) and reliably renders `⚪ [sink:guarded]`.
+  - **Eliminate SIMD Fast-Path & ML Identifier False Positives (`pre-ast.mjs`)**: Scoped periodic `%`/`&` sampling checks in `OBS_GUARD_COND_RE` to counter/frame/step identifiers (never matching `if (n % 8 == 0)` or `if ((n & 7) == 0)`), prevented `log` prefix matches on ML variables (`logits`, `log_scale`, `log(x)`), and preserved `pendingIfObs` across nested braceless `if (debug) if (n > 0) { ... }`.
+  - **Pointer-Deref Copies, `auto` Index Temps & Math Intrinsics (`pre-ast.mjs`)**: Normalized unary pointer-offset dereferences (`*(dst + r * W + c) = *(src + r * pitch + c)`, `*dst++ = *src++`) while preserving binary pointer arithmetic (`*(src + i) * 2.0f`), supported `auto` / `uint*_t` / `int*_t` / `long` / `ptrdiff_t` index temporaries, and added missing math intrinsics (`erf`/`erff`/`erfc`/`cbrt`/`floor`/`ceil`/`round`/`trunc`/`exp2`/`log2f`/`atan2`/`sinh`/`cosh`/`clamp`).
+  - **Broadened Kineto Compute Op Recognition (`importers.mjs`)**: Added `layer_norm`/`native_layer_norm`, `rms_norm`, `group_norm`, `batch_norm`, `softmax`/`log_softmax`, `gelu`, `silu`, `add`/`mul`/`div`/`sub`, and `einsum` to `KINETO_COMPUTE_OP_RE` while preserving standalone `aten::clone` `[retention copy]` behavior (`npm test`: 66 tests).
+
 ## [0.8.0] - 2026-12-17
 - **Compute-Loop Prioritization, Calm Retention-Copy Mode, Compiler `memcpy` Idiom Recognition & Guarded Observability-Sink Suppression (`pre-ast.mjs`, `dwarf-asm.mjs`, `clang.mjs`, `gcc.mjs`, `msvc.mjs`, `fixes.mjs`, `scope-filter.mjs`, `importers.mjs`, `overlay.mjs`, `extension.js`)**:
   - **Mechanical `loopRole` Classification (`pre-ast.mjs`)**: Stripped balanced `[...]` subscript address math before checking payload FLOPs (`isPureCopy`, `flopsPerIter`), tracked `#ifdef DEBUG` / `#ifndef NDEBUG` / `#if 0` ranges, enclosing periodic/debug/dump `if` guards, and logging I/O (`printf`/`spdlog::`/`LOG_`/`fwrite`), emitting `preCompile.loopRole`: `'observability-guarded'` | `'data-copy'` | `'compute'`.

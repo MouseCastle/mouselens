@@ -328,8 +328,58 @@ function stripBalancedBrackets(code) {
 }
 
 const OBS_IO_RE = /\b(?:printf|fprintf|snprintf|puts|fwrite|spdlog::\w+|std::cout|std::cerr|LOG_[A-Z_]+)\b/;
-const OBS_GUARD_COND_RE = /(?:%\s*(?:\d+|[A-Za-z_]\w*)\s*==\s*0|&\s*(?:0x[0-9a-fA-F]+|\d+|[A-Za-z_]\w*)\s*\)?\s*==\s*0|\b(?:debug|dump|trace|log|logging|save_frame|record|verbose|unlikely|__builtin_expect|diag|snapshot|audit)\w*\b)/i;
-const PAYLOAD_MATH_FN_RE = /\b(?:fma|fmaf|sqrt|sqrtf|rsqrt|rsqrtf|exp|expf|__expf|log|logf|log2|log10|sin|sinf|cos|cosf|tan|tanh|tanhf|pow|powf|fabs|fabsf|abs|min|max|fmin|fmax|__fmaf|__half2float|__float2half|__bfloat162float|__float2bfloat16|__shfl_\w+|__dp4a)\s*\(/;
+const OBS_GUARD_COND_RE = /(?:(?:^|[^A-Za-z0-9_])(?:[A-Za-z0-9_]*_)?(?:step|iter|frame|tick|epoch|batch|cnt|count|idx|seq|sample|call|id)\w*\s*(?:%\s*(?:\d+|[A-Za-z_]\w*)|&\s*(?:0x[0-9a-fA-F]+|\d+|[A-Za-z_]\w*))\s*\)?\s*==\s*0|\b(?:debug|dump|trace|logger|logging|log_(?:level|enabled|every|interval|file|dir|path|msg|out|stats|debug|info|warn|err|trace|dump|frame)|(?:enable|should|do|is|use)_log\w*|save_frame|record|verbose|unlikely|__builtin_expect|diag|snapshot|audit)\w*\b|\blog\b(?!\s*\())/i;
+const PAYLOAD_MATH_FN_RE = /\b(?:fma|fmaf|sqrt|sqrtf|rsqrt|rsqrtf|cbrt|cbrtf|exp|expf|exp2|exp2f|__expf|log|logf|log2|log2f|log10|log10f|log1p|log1pf|erf|erff|erfc|erfcf|sin|sinf|cos|cosf|tan|tanf|tanh|tanhf|sinh|sinhf|cosh|coshf|atan|atanf|atan2|atan2f|pow|powf|floor|floorf|ceil|ceilf|round|roundf|trunc|truncf|fabs|fabsf|abs|min|max|fmin|fminf|fmax|fmaxf|clamp|__fmaf|__half2float|__float2half|__bfloat162float|__float2bfloat16|__shfl_\w+|__dp4a)\s*\(/;
+
+/**
+ * Replaces unary pointer-offset dereferences (`*(dst + r * W + c)`, `*src++`) with `__DEREF__`
+ * while preserving binary multiplication (`*(src + i) * 2.0f`, `(*a++) * (*b++)`).
+ */
+function stripPointerDerefs(stmt) {
+  if (!stmt.includes('*')) return stmt;
+  const len = stmt.length;
+  const parts = [];
+  let segStart = 0;
+  let prevNonSpace = '';
+  let i = 0;
+
+  while (i < len) {
+    const ch = stmt[i];
+    if (ch === '*') {
+      const isUnaryPos = prevNonSpace === '' || '=({,?:+-*/%&|^!~<>'.includes(prevNonSpace);
+      if (isUnaryPos) {
+        let j = i + 1;
+        while (j < len && /\s/.test(stmt[j])) j++;
+        if (stmt[j] === '(') {
+          const close = findMatchingParen(stmt, j);
+          const inner = stmt.slice(j + 1, close);
+          if (!PAYLOAD_MATH_FN_RE.test(inner) && !/\d+\.\d|\d[eE][+-]?\d|\b\d+[fFdD]\b/.test(inner)) {
+            if (i > segStart) parts.push(stmt.slice(segStart, i));
+            parts.push('__DEREF__');
+            segStart = close + 1;
+            i = close + 1;
+            prevNonSpace = '_';
+            continue;
+          }
+        } else {
+          const idM = stmt.slice(j).match(/^(?:(?:\+\+|--)\s*)?[A-Za-z_]\w*(?:\s*(?:\+\+|--))?/);
+          if (idM) {
+            if (i > segStart) parts.push(stmt.slice(segStart, i));
+            parts.push('__DEREF__');
+            segStart = j + idM[0].length;
+            i = segStart;
+            prevNonSpace = '_';
+            continue;
+          }
+        }
+      }
+    }
+    if (!/\s/.test(ch)) prevNonSpace = ch;
+    i++;
+  }
+  if (segStart < len) parts.push(stmt.slice(segStart));
+  return parts.length === 1 ? parts[0] : parts.join('');
+}
 
 /**
  * Separates payload arithmetic/reductions/atomics from subscript & pointer-offset address math.
@@ -358,8 +408,16 @@ function classifyLoopPayload(bodyCode, { hasAtomics = false, isCuda = false } = 
     if (isCuda && /\b(?:threadIdx|blockIdx|blockDim|gridDim)\.[xyz]\b/.test(rawStmt) && !/\[\]/.test(rawStmt)) continue;
     // Skip pointer-offset address setup lines (`const float* row = frame + r * pitch`)
     if (/^(?:const\s+)?(?:[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*\s*)+\*\s*(?:__restrict__?|restrict)?\s*[A-Za-z_]\w*\s*=/.test(rawStmt)) continue;
-    // Skip pure integer index calculation declarations (`int idx = r * W + c`) when not touching arrays
-    if (/^(?:const\s+)?(?:unsigned\s+|signed\s+)?(?:int|size_t|ptrdiff_t|int32_t|int64_t|uint32_t|uint64_t|long)\s+[A-Za-z_]\w*\s*=/.test(rawStmt) && !/\[\]/.test(rawStmt)) continue;
+    // Skip pure integer index calculation declarations (`int idx = r * W + c`, `uint64_t off = ...`) when not touching arrays
+    if (/^(?:const\s+)?(?:unsigned\s+|signed\s+)?(?:long\s+long|int|size_t|ptrdiff_t|ssize_t|int\d*_t|uint\d*_t|long|short)\s+[A-Za-z_]\w*\s*=/.test(rawStmt) && !/\[\]/.test(rawStmt)) continue;
+    // Skip `auto` index-temporary declarations (`auto idx = r * pitch + c;`) when free of float/math payload ops and used for indexing
+    const autoIdxM = rawStmt.match(/^(?:const\s+)?auto\s+([A-Za-z_]\w*)\s*=/);
+    if (autoIdxM && !/\[\]/.test(rawStmt) && !PAYLOAD_MATH_FN_RE.test(rawStmt) && !/\d+\.\d|\d[eE][+-]?\d|\b\d+[fFdD]\b/.test(rawStmt)) {
+      const vName = autoIdxM[1];
+      const looksLikeIdx = /^(?:idx|index|off|offset|pos|row|col|slot|base|stride|pitch|len|cnt|count|addr|ptr|dst|src|elem|byte|i|j|k|r|c)(?:_|\d|$)/i.test(vName);
+      const usedInAddr = new RegExp(`(?:\\[[^\\]]*\\b${vName}\\b[^\\]]*\\]|[+-]\\s*${vName}\\b)`).test(bodyCode);
+      if (looksLikeIdx || usedInAddr) continue;
+    }
 
     // Strip C/C++ casts (`reinterpret_cast<const float4*>`, `static_cast<...>`, `(const float*)`)
     let s = rawStmt
@@ -374,6 +432,9 @@ function classifyLoopPayload(bodyCode, { hasAtomics = false, isCuda = false } = 
       if (!afterIf) continue;
       s = afterIf;
     }
+
+    // Normalize pointer-offset dereferences (`*(dst + r * W + c) = *(src + r * pitch + c)`, `*dst++ = *src++`)
+    s = stripPointerDerefs(s);
 
     if (/\b(?:memcpy|memmove|memset|std::copy|std::copy_n|std::fill|push_back|emplace_back)\s*\(/.test(s)) {
       hasCopyOrMove = true;
@@ -441,7 +502,7 @@ function hasObservabilityEnclosingGuard(cleanSrc, fnOpenBrace, loopStartOffset) 
       if (prefix[p] === '(') {
         const close = findMatchingParen(prefix, p);
         const cond = prefix.slice(p + 1, close);
-        pendingIfObs = OBS_GUARD_COND_RE.test(cond);
+        pendingIfObs = pendingIfObs || OBS_GUARD_COND_RE.test(cond);
         i = close + 1;
         continue;
       }

@@ -60,7 +60,7 @@ function scoreLoopSignal(loop, { cursorLine = 0, overlayHotLines = new Set(), ac
   const role = pre?.loopRole || 'compute';
   if (role === 'compute') score += 250;
   else if (role === 'data-copy') score -= 180;
-  else if (role === 'observability-guarded') score -= 600;
+  else if (role === 'observability-guarded' && !onCursorLoop) score -= 600;
 
   // PRE mechanical severity (when uncompiled)
   if (!post && pre && role === 'compute') {

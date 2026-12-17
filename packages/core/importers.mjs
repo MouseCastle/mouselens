@@ -587,7 +587,7 @@ function parsePythonFrameName(name = '') {
   return { file: m[1].trim(), line: parseInt(m[2], 10), func: m[3].trim() };
 }
 
-const KINETO_COMPUTE_OP_RE = /\b(?:aten::linear|aten::mm|aten::addmm|aten::bmm|aten::matmul|aten::conv\w*|aten::scaled_dot_product_attention)\b/i;
+const KINETO_COMPUTE_OP_RE = /\b(?:aten::linear|aten::mm|aten::addmm|aten::bmm|aten::matmul|aten::conv\w*|aten::scaled_dot_product_attention|aten::(?:native_)?layer_norm|aten::rms_norm|aten::group_norm|aten::batch_norm|aten::_*log_softmax\w*|aten::_*softmax\w*|aten::gelu|aten::silu|aten::add_?|aten::mul_?|aten::div_?|aten::sub_?|aten::einsum)\b/i;
 
 function hasNonContiguousInputStrides(args) {
   if (!args || typeof args !== 'object') return false;

@@ -2660,4 +2660,136 @@ describe('mouselens v0.8.0 · Compute-Loop Prioritization, Calm Retention-Copy, 
     assert.equal(proj.critical, true);
     assert.match(proj.tag, /⚠ non-contiguous view -> \.contiguous\(\) copy/);
   });
+
+  it('v0.8.1 micro-hardening: cursor-selected guarded loop survival, SIMD modulo/ML log_scale guards, ptr/auto copies + math intrinsics, and Kineto norm/activation compute ops', () => {
+    // 1. Cursor-selected observability-guarded loop inside a large function with 16 sibling compute loops (> maxBadges)
+    const bigFnLines = ['void big_mixed(float* __restrict dst, const float* __restrict a, const float* __restrict b, int n, bool debug) {'];
+    bigFnLines.push('  if (debug) {');
+    bigFnLines.push('    for (int i = 0; i < n; ++i) printf("%f\\n", a[i]);');
+    bigFnLines.push('  }');
+    for (let k = 0; k < 16; k++) {
+      bigFnLines.push(`  for (int i = 0; i < n; ++i) dst[i] = a[i] * b[i] + ${k + 1}.0f;`);
+    }
+    bigFnLines.push('}');
+    const bigPre = analyzePre(bigFnLines.join('\n'), { fileName: 'big_mixed.cpp' });
+    assert.equal(bigPre.loops.length, 17);
+    const guardedLoop = bigPre.loops[0];
+    assert.equal(guardedLoop.preCompile.loopRole, 'observability-guarded');
+    const smartOnCursor = filterLoopsForDisplay(bigPre.loops, {
+      mode: 'smart',
+      maxBadges: 14,
+      cursorLine: guardedLoop.source.innerLoopLine
+    });
+    assert.equal(smartOnCursor.visibleLoops.length, 14);
+    assert.ok(
+      smartOnCursor.visibleLoops.some(l => l.id === guardedLoop.id),
+      'Cursor-selected observability-guarded loop must NOT be evicted by sibling compute loops in smart mode'
+    );
+
+    // 2. SIMD divisibility fast-paths, ML log_scale/logits identifiers, and nested braceless if (debug) if (n > 0)
+    const guardEdgeCpp = [
+      'void simd_mod_fast(float* __restrict dst, const float* __restrict src, int n) {',
+      '  if (n % 8 == 0) {',
+      '    for (int i = 0; i < n; ++i) dst[i] = src[i] * 2.0f;',
+      '  }',
+      '}',
+      'void simd_mask_fast(float* __restrict dst, const float* __restrict src, int n) {',
+      '  if ((n & 7) == 0) {',
+      '    for (int i = 0; i < n; ++i) dst[i] = src[i] + 1.0f;',
+      '  }',
+      '}',
+      'void scale_logits(float* __restrict out, const float* __restrict logits, float log_scale, int n) {',
+      '  if (log_scale > 0.0f && logits[0] > -10.0f) {',
+      '    for (int i = 0; i < n; ++i) out[i] = logits[i] * log_scale;',
+      '  }',
+      '}',
+      'void nested_debug_guard(float* __restrict dst, const float* __restrict src, int n, bool debug) {',
+      '  if (debug) if (n > 0) {',
+      '    for (int i = 0; i < n; ++i) dst[i] = src[i];',
+      '  }',
+      '}'
+    ].join('\n');
+    const guardPre = analyzePre(guardEdgeCpp, { fileName: 'guard_edges.cpp' });
+    assert.equal(guardPre.loops.find(l => l.fnName === 'simd_mod_fast').preCompile.loopRole, 'compute');
+    assert.equal(guardPre.loops.find(l => l.fnName === 'simd_mask_fast').preCompile.loopRole, 'compute');
+    assert.equal(guardPre.loops.find(l => l.fnName === 'scale_logits').preCompile.loopRole, 'compute');
+    assert.equal(guardPre.loops.find(l => l.fnName === 'nested_debug_guard').preCompile.loopRole, 'observability-guarded');
+
+    // 3. Pointer-dereference copies, auto index temps, and single-intrinsic math loops
+    const copyMathCpp = [
+      'void ptr_offset_copy(float* __restrict dst, const float* __restrict src, int H, int W, int pitch) {',
+      '  for (int r = 0; r < H; ++r) {',
+      '    for (int c = 0; c < W; ++c) {',
+      '      *(dst + r * W + c) = *(src + r * pitch + c);',
+      '    }',
+      '  }',
+      '}',
+      'void ptr_inc_copy(float* __restrict dst, const float* __restrict src, int n) {',
+      '  for (int i = 0; i < n; ++i) {',
+      '    *dst++ = *src++;',
+      '  }',
+      '}',
+      'void auto_idx_copy(float* __restrict dst, const float* __restrict src, int H, int W, int pitch) {',
+      '  for (int r = 0; r < H; ++r) {',
+      '    for (int c = 0; c < W; ++c) {',
+      '      auto idx = r * pitch + c;',
+      '      dst[r * W + c] = src[idx];',
+      '    }',
+      '  }',
+      '}',
+      'void ptr_scale_compute(float* __restrict dst, const float* __restrict src, int n) {',
+      '  for (int i = 0; i < n; ++i) {',
+      '    *(dst + i) = *(src + i) * 2.0f;',
+      '  }',
+      '}',
+      'void erf_activation(float* __restrict dst, const float* __restrict src, int n) {',
+      '  for (int i = 0; i < n; ++i) dst[i] = erff(src[i]);',
+      '}',
+      'void floor_quant(float* __restrict dst, const float* __restrict src, int n) {',
+      '  for (int i = 0; i < n; ++i) dst[i] = floorf(src[i]);',
+      '}'
+    ].join('\n');
+    const copyMathPre = analyzePre(copyMathCpp, { fileName: 'copy_math.cpp' });
+    const lPtrOff = copyMathPre.loops.find(l => l.fnName === 'ptr_offset_copy');
+    const lPtrInc = copyMathPre.loops.find(l => l.fnName === 'ptr_inc_copy');
+    const lAutoIdx = copyMathPre.loops.find(l => l.fnName === 'auto_idx_copy');
+    const lPtrComp = copyMathPre.loops.find(l => l.fnName === 'ptr_scale_compute');
+    const lErf = copyMathPre.loops.find(l => l.fnName === 'erf_activation');
+    const lFloor = copyMathPre.loops.find(l => l.fnName === 'floor_quant');
+
+    assert.equal(lPtrOff.preCompile.loopRole, 'data-copy');
+    assert.equal(lPtrOff.preCompile.flopsPerIter, 0);
+    assert.equal(lPtrInc.preCompile.loopRole, 'data-copy');
+    assert.equal(lPtrInc.preCompile.flopsPerIter, 0);
+    assert.equal(lAutoIdx.preCompile.loopRole, 'data-copy');
+    assert.equal(lAutoIdx.preCompile.flopsPerIter, 0);
+    assert.equal(lPtrComp.preCompile.loopRole, 'compute');
+    assert.equal(lErf.preCompile.loopRole, 'compute');
+    assert.equal(lFloor.preCompile.loopRole, 'compute');
+
+    // 4. Broadened Kineto KINETO_COMPUTE_OP_RE (layer_norm, silu, einsum) vs standalone aten::clone
+    const kinetoNorm = {
+      traceEvents: [
+        { ph: 'X', cat: 'python_function', name: '/app/norm.py(15): save_snap', ts: 0, dur: 60, tid: 1 },
+        { ph: 'X', cat: 'cpu_op', name: 'aten::clone', ts: 5, dur: 40, tid: 1, args: {} },
+        { ph: 'X', cat: 'python_function', name: '/app/norm.py(42): apply_ln', ts: 100, dur: 500, tid: 1 },
+        { ph: 'X', cat: 'cpu_op', name: 'aten::native_layer_norm', ts: 110, dur: 280, tid: 1, args: { 'Input Strides': [[1, 128]] } },
+        { ph: 'X', cat: 'cpu_op', name: 'aten::contiguous', ts: 400, dur: 150, tid: 1, args: {} },
+        { ph: 'X', cat: 'python_function', name: '/app/norm.py(68): apply_silu', ts: 650, dur: 440, tid: 1 },
+        { ph: 'X', cat: 'cpu_op', name: 'aten::silu', ts: 660, dur: 220, tid: 1, args: { 'Input Strides': [[1, 64]] } },
+        { ph: 'X', cat: 'cpu_op', name: 'aten::contiguous', ts: 900, dur: 120, tid: 1, args: {} }
+      ]
+    };
+    const knOv = importProfilerReport(kinetoNorm, { filePath: 'kineto_norm.json' });
+    const eSnap = knOv.entries.find(e => e.line === 15);
+    const eLn = knOv.entries.find(e => e.line === 42);
+    const eSilu = knOv.entries.find(e => e.line === 68);
+    assert.equal(eSnap.retentionCopy, true);
+    assert.equal(eSnap.critical, false);
+    assert.equal(eLn.nonContiguousView, true);
+    assert.equal(eLn.critical, true);
+    assert.match(eLn.tag, /non-contiguous view -> \.contiguous\(\) copy/);
+    assert.equal(eSilu.nonContiguousView, true);
+    assert.equal(eSilu.critical, true);
+  });
 });
