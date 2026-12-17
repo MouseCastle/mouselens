@@ -200,7 +200,9 @@ export function matchClangLoopPost(loopEntry, buildResult) {
   const stepBytes = strideElems * elemBytes;
   const cacheUtil = computeMemUtil(strideElems, elemBytes, 64);
 
-  const loopAsm = analyzeLoopDwarfAsm(buildResult.parsedAsm, [lStart, lEnd], elemBytes);
+  const loopAsm = analyzeLoopDwarfAsm(buildResult.parsedAsm, [lStart, lEnd], elemBytes, {
+    restrict: loopEntry.preCompile?.restrict !== false
+  });
 
   const lanes = vec ? vec.lanes : (loopAsm ? loopAsm.observedLanes : 1);
   const unroll = vec ? vec.interleave : 1;
@@ -235,6 +237,7 @@ export function matchClangLoopPost(loopEntry, buildResult) {
     strideElems,
     cacheUtil,
     guardBranches,
+    versionedLoop: loopAsm?.versionedLoop || null,
     hasFma: Boolean(loopAsm?.hasFma),
     hasBranchlessMask: Boolean(loopAsm?.hasBranchlessMask),
     hasHorizontalMerge: loopEntry.preCompile.shape === 'reduce' && lanes > 1,

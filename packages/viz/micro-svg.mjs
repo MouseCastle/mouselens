@@ -80,6 +80,38 @@ export function computeAssumedMemoryUtil(assumedStrideElems, elemBytes = 4, line
   return Math.min(1, Math.max(1 / elemsPerLine, 1 / s));
 }
 
+const SM_SPECS = {
+  sm_75: { maxWarpsPerSm: 32, maxRegsPerSm: 65536, maxSmemBytes: 65536 },
+  sm_80: { maxWarpsPerSm: 64, maxRegsPerSm: 65536, maxSmemBytes: 167936 },
+  sm_86: { maxWarpsPerSm: 48, maxRegsPerSm: 65536, maxSmemBytes: 102400 },
+  sm_89: { maxWarpsPerSm: 48, maxRegsPerSm: 65536, maxSmemBytes: 102400 },
+  sm_90: { maxWarpsPerSm: 64, maxRegsPerSm: 65536, maxSmemBytes: 233472 }
+};
+
+export function computeDynamicSmemOccupancy({
+  arch = 'sm_86',
+  registers = 32,
+  staticSmemBytes = 0,
+  dynamicSmemBytes = 0,
+  blockThreads = 256
+} = {}) {
+  const key = String(arch || 'sm_86').toLowerCase().replace(/^compute_/, 'sm_');
+  const spec = SM_SPECS[key] || SM_SPECS.sm_86;
+  const warpsPerBlock = Math.max(1, Math.ceil((Number(blockThreads) || 256) / 32));
+  const regsAligned = Math.max(8, Math.ceil((Number(registers) || 8) / 8) * 8);
+  const maxWarpsByRegs = Math.floor(spec.maxRegsPerSm / (regsAligned * 32));
+  const totalSmemBytes = Math.max(0, (Number(staticSmemBytes) || 0) + (Number(dynamicSmemBytes) || 0));
+  const maxWarpsBySmem = totalSmemBytes > 0 ? Math.floor(spec.maxSmemBytes / totalSmemBytes) * warpsPerBlock : spec.maxWarpsPerSm;
+  const activeWarps = Math.min(spec.maxWarpsPerSm, maxWarpsByRegs, maxWarpsBySmem);
+  const occupancyPct = Math.min(100, Math.max(0, Math.round((activeWarps / spec.maxWarpsPerSm) * 100)));
+  return {
+    occupancyPct,
+    activeWarps,
+    totalSmemBytes,
+    requiresOptInSmem: totalSmemBytes > 49152
+  };
+}
+
 export function renderHoverSvg({
   pre,
   post = null,
@@ -89,7 +121,9 @@ export function renderHoverSvg({
   dark = false,
   targetKind = null,
   assumedStrideElems = null,
-  measuredUtil = null
+  assumedDynamicSmemBytes = null,
+  measuredUtil = null,
+  measuredActiveLanes = null
 }) {
   const kind = targetKind || ((pre && (pre.shape === 'gpu-map' || pre.shape === 'shared-tile')) ? 'gpu' : 'cpu');
   const showGauges = !dirty && Boolean(post);
@@ -135,19 +169,33 @@ export function renderHoverSvg({
       : (assumedStrideElems != null
         ? computeAssumedMemoryUtil(assumedStrideElems, pre.elemBytes || 4, 128)
         : baseSectorUtil);
-    const activeLanes = post.activeLanes != null ? post.activeLanes : 32;
-    const isDiv = bn.primary === 'warp-divergence';
+    const activeLanes = measuredActiveLanes != null
+      ? Math.max(1, Math.min(32, Number(measuredActiveLanes)))
+      : (post.activeLanes != null ? post.activeLanes : 32);
+    const isDiv = bn.primary === 'warp-divergence' || (measuredActiveLanes != null && activeLanes < 24);
     const isStrided = sectorUtil < 0.5;
     const isCompute = bn.primary === 'compute';
-    const bad = isDiv || isStrided || (isBank && bankWay > 1);
+    const dynOcc = assumedDynamicSmemBytes != null
+      ? computeDynamicSmemOccupancy({
+        arch: post.arch || 'sm_86',
+        registers: post.registers || 32,
+        staticSmemBytes: post.smemBytes || 0,
+        dynamicSmemBytes: assumedDynamicSmemBytes
+      })
+      : null;
+    const bad = isDiv || isStrided || (isBank && bankWay > 1) || Boolean(dynOcc && dynOcc.occupancyPct < 50);
     const col = bad ? pal.orange : pal.teal;
 
     const tcTag = post.usesTensorCore ? ' · TensorCore' : (post.usesAsyncCopy ? ' · cp.async' : '');
-    const costLabel = isBank
-      ? (bankWay > 1 ? `${bankWay}-way serial Bank 0 (baseline: 1-way)` : `1-way conflict-free 32 banks${tcTag}`)
-      : (isStrided
-        ? `8x sectors for 1 warp (baseline: 1x tx)`
-        : (isDiv ? '2x pass warp divergence (baseline: 1x pass)' : `1x 128B sector · 32/32 threads${tcTag}`));
+    const costLabel = dynOcc
+      ? `dyn smem ${Math.round(dynOcc.totalSmemBytes / 1024)}KB · occ ${dynOcc.occupancyPct}%${dynOcc.requiresOptInSmem ? ' (>48KB opt-in!)' : ''}`
+      : (isBank
+        ? (bankWay > 1 ? `${bankWay}-way serial Bank 0 (baseline: 1-way)` : `1-way conflict-free 32 banks${tcTag}`)
+        : (isStrided
+          ? `8x sectors for 1 warp (baseline: 1x tx)`
+          : (isDiv
+            ? (measuredActiveLanes != null ? `diverged ${activeLanes.toFixed(1)}/32w [measured]` : '2x pass warp divergence (baseline: 1x pass)')
+            : `1x 128B sector · 32/32 threads${tcTag}`)));
     els.push(`<text x="${lx}" y="12" font-family="ui-monospace,Consolas,monospace" font-size="8.8" font-weight="700" fill="${col}">${escXml(costLabel)}</text>`);
 
     for (let i = 0; i < 32; i++) {
@@ -203,12 +251,14 @@ export function renderHoverSvg({
         valueText: isBank ? (bankWay === 1 ? '100% (1w)' : `${Math.round(memEff * 100)}% (${bankWay}w!)`) : `${Math.round(memEff * 100)}% (${Math.round(1 / Math.max(0.03125, memEff))}x tx)`
       },
       {
-        label: 'Warp',
-        frac: laneEff,
-        baseFrac: baseLaneEff,
-        color: laneEff >= 0.9 ? pal.teal : pal.orange,
-        textColor: laneEff >= 0.9 ? pal.teal : pal.orange,
-        valueText: `${activeLanes}/32 (${isDiv ? '2x pass' : '1x pass'})`
+        label: dynOcc ? 'Occ' : 'Warp',
+        frac: dynOcc ? (dynOcc.occupancyPct / 100) : laneEff,
+        baseFrac: dynOcc ? null : baseLaneEff,
+        color: (dynOcc ? dynOcc.occupancyPct >= 50 : laneEff >= 0.9) ? pal.teal : pal.orange,
+        textColor: (dynOcc ? dynOcc.occupancyPct >= 50 : laneEff >= 0.9) ? pal.teal : pal.orange,
+        valueText: dynOcc
+          ? `${dynOcc.occupancyPct}% (${Math.round(dynOcc.totalSmemBytes / 1024)}KB)`
+          : `${activeLanes}/32 (${isDiv ? (measuredActiveLanes != null ? 'measured' : '2x pass') : '1x pass'})`
       },
       {
         label: 'Roof',

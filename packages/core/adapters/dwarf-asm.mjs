@@ -85,13 +85,15 @@ export function parseDwarfAsm(asmText, targetFile = null) {
   let curLine = null;
   let inFuncPrologue = false;
   let insnSinceLabel = 0;
+  let curBlockId = 0;
 
   for (const raw of String(asmText || '').split(/\r?\n/)) {
     const t = raw.trim();
     if (!t) continue;
 
-    // Function entry label
+    // Function or basic-block label (`.LBB0_2:`, `.L3:`, `LBB0_4:`, `fn_name:`)
     if (/^[A-Za-z_.$][\w.$@]*:$/.test(t)) {
+      curBlockId++;
       if (!t.startsWith('.L') && !t.startsWith('LBB')) {
         inFuncPrologue = true;
         insnSinceLabel = 0;
@@ -128,6 +130,7 @@ export function parseDwarfAsm(asmText, targetFile = null) {
     instructions.push({
       fileId: curFileId,
       srcLine: curLine,
+      blockId: curBlockId,
       text: t,
       isPrologue: inFuncPrologue
     });
@@ -136,34 +139,76 @@ export function parseDwarfAsm(asmText, targetFile = null) {
   return { fileTable, targetIds, instructions };
 }
 
+function isVectorInsn(txt, op) {
+  if (/\b%?zmm\d+\b/i.test(txt)) return true;
+  if (/\b%?ymm\d+\b/i.test(txt)) return true;
+  if (/\bv?(?:add|mul|sub|div|max|min|fmadd\d*|movu|mova)(?:ps|pd)\b/i.test(op) && /\b%?xmm\d+\b/i.test(txt)) return true;
+  if (/\bv\d+\.(?:4s|2d|8h)\b/i.test(txt)) return true;
+  return false;
+}
+
+function isScalarComputeOrMemInsn(txt, op) {
+  if (/\bv?(?:add|mul|sub|div|max|min|fmadd\d*|mov)(?:ss|sd)\b/i.test(op)) return true;
+  if (/^f(?:add|mul|sub|div|madd)$/.test(op) && /\b[sd]\d+\b/i.test(txt)) return true;
+  if (/^(?:ldr|str)\b/i.test(op) && /\b[sdwx]\d+\b/i.test(txt)) return true;
+  if (/^(?:movl|movq|addl|addq|imull|imulq)\b/i.test(op) && /\(%r|\(%e|\[r/i.test(txt)) return true;
+  return false;
+}
+
 /**
- * Extracts loop-local mechanical metrics and `{ srcLine, text }` lines for `[lStart, lEnd]`.
+ * Extracts loop-local mechanical metrics, `{ srcLine, text }` lines, and compiler
+ * loop-versioning ("fake vectorization") dual-loop fallback metadata for `[lStart, lEnd]`.
  */
-export function analyzeLoopDwarfAsm(parsedAsm, [lStart, lEnd], elemBytes = 4) {
+export function analyzeLoopDwarfAsm(parsedAsm, [lStart, lEnd], elemBytes = 4, { restrict = true } = {}) {
   if (!parsedAsm || !Array.isArray(parsedAsm.instructions) || parsedAsm.instructions.length === 0) {
     return null;
   }
 
   const loopInsns = [];
   let firstIdx = -1;
+  let firstVecIdx = -1;
+  const blockMap = new Map(); // blockId -> { insns, hasVec, scalarComputeMemCount }
+
   for (let i = 0; i < parsedAsm.instructions.length; i++) {
     const insn = parsedAsm.instructions[i];
     if (insn.srcLine >= lStart && insn.srcLine <= lEnd) {
       if (firstIdx === -1) firstIdx = i;
       loopInsns.push(insn);
+      const op = insn.text.split(/\s+/)[0].toLowerCase();
+      const vec = isVectorInsn(insn.text, op);
+      if (vec && firstVecIdx === -1) firstVecIdx = i;
+      const bid = insn.blockId ?? 0;
+      if (!blockMap.has(bid)) {
+        blockMap.set(bid, { insns: [], hasVec: false, scalarComputeMemCount: 0 });
+      }
+      const blk = blockMap.get(bid);
+      blk.insns.push(insn);
+      if (vec) blk.hasVec = true;
+      else if (isScalarComputeOrMemInsn(insn.text, op)) blk.scalarComputeMemCount++;
     }
   }
 
   if (loopInsns.length === 0) return null;
 
-  // Count pre-loop alias/bounds guard branches in a small window before loop entry
+  // Count pre-loop alias/bounds guard branches and detect immediate trip-count threshold compare
   let guardBranches = 0;
-  if (firstIdx > 0) {
-    const preStart = Math.max(0, firstIdx - 18);
-    for (let i = preStart; i < firstIdx; i++) {
+  let minVectorTripCount = null;
+  const guardAnchor = firstVecIdx !== -1 ? firstVecIdx : firstIdx;
+  if (guardAnchor > 0) {
+    const preStart = Math.max(0, guardAnchor - 24);
+    for (let i = preStart; i < guardAnchor; i++) {
       const txt = parsedAsm.instructions[i].text;
       if (/^\s*(?:ja|jae|jb|jbe|b\.hi|b\.hs|b\.lo|b\.ls)\b/i.test(txt)) {
         guardBranches++;
+      }
+      const cmpM = txt.match(/^\s*cmp[lq]?\s+\$(\d+)\s*,/i)
+        || txt.match(/^\s*cmp\s+[wx]\d+\s*,\s*#(\d+)/i)
+        || txt.match(/^\s*cmp\s+(?:dword|qword)?[^,]+,\s*(\d+)\b/i);
+      if (cmpM) {
+        const imm = parseInt(cmpM[1], 10);
+        if (imm >= 8 && imm <= 128) {
+          minVectorTripCount = minVectorTripCount === null ? imm : Math.max(minVectorTripCount, imm);
+        }
       }
     }
   }
@@ -239,6 +284,26 @@ export function analyzeLoopDwarfAsm(parsedAsm, [lStart, lEnd], elemBytes = 4) {
   const memBytes = Math.max(elemBytes, memOps * (observedLanes * elemBytes));
   const arithIntensity = Number((totalFlops / Math.max(1, memBytes)).toFixed(3));
 
+  // Detect dual-loop compiler versioning ("fake vectorization" with scalar fallback block)
+  let hasVecBlock = false;
+  let hasScalarFallbackBlock = false;
+  for (const blk of blockMap.values()) {
+    if (blk.hasVec) hasVecBlock = true;
+    else if (blk.insns.length >= 3 && blk.scalarComputeMemCount >= 2) hasScalarFallbackBlock = true;
+  }
+  const versionedLoop = (
+    observedLanes > 1 &&
+    hasVecBlock &&
+    hasScalarFallbackBlock &&
+    (guardBranches >= 1 || !restrict || (minVectorTripCount !== null && minVectorTripCount >= observedLanes * 2))
+  )
+    ? {
+      dualLoop: true,
+      minVectorTripCount: minVectorTripCount || observedLanes,
+      aliasGuarded: guardBranches >= 2
+    }
+    : null;
+
   const asmLines = loopInsns.slice(0, 40).map(x => ({ srcLine: x.srcLine, text: x.text }));
   return {
     regBits,
@@ -250,6 +315,7 @@ export function analyzeLoopDwarfAsm(parsedAsm, [lStart, lEnd], elemBytes = 4) {
     guardBranches,
     depChain,
     arithIntensity,
+    versionedLoop,
     hotLoopAsm: asmLines.map(x => x.text),
     asmLines
   };

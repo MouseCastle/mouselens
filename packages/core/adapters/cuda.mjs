@@ -155,6 +155,8 @@ export function parsePtxEntries(ptxText, targetFile = null) {
           asyncCopyOps: 0,
           tensorCoreOps: 0,
           dp4aOps: 0,
+          globalAtomics: 0,
+          condBranches: 0,
           ptxParametricStrideOps: 0
         });
       }
@@ -229,6 +231,8 @@ export function parsePtxEntries(ptxText, targetFile = null) {
           if (/\bcp\.async(?:\.bulk)?\b/.test(l)) d.asyncCopyOps++;
           if (/\b(?:mma\.sync|wgmma\.mma_async|tcgen05\.mma)\b/.test(l)) d.tensorCoreOps++;
           if (/\bdp4a\.[us]32\.[us]32\b/.test(l)) d.dp4aOps++;
+          if (/\b(?:atom|red)\.global\b/.test(l)) d.globalAtomics++;
+          if (/^@!?%p\d+\s+bra\b/.test(l)) d.condBranches++;
           if (hitParametricGlobal) d.ptxParametricStrideOps++;
         }
       }
@@ -248,7 +252,9 @@ export function parsePtxEntries(ptxText, targetFile = null) {
     const asyncCopyOps = (body.match(/\bcp\.async(?:\.bulk)?\b/g) || []).length;
     const dp4aOps = (body.match(/\bdp4a\.[us]32\.[us]32\b/g) || []).length;
     const addMulOps = (body.match(/\b(?:add|mul|sub)\.(?:f32|f16|f16x2|bf16|bf16x2)\b/g) || []).length;
-    const condBranches = (body.match(/@%p\d+\s+bra\b/g) || []).length;
+    const condBranches = (body.match(/@!?%p\d+\s+bra\b/g) || []).length;
+    const globalAtomics = (body.match(/\b(?:atom|red)\.global\b/g) || []).length;
+    const hasDynamicSmem = /\.extern\s+\.shared\b/.test(body);
     // Ignore `shl.b32 ..., 1|2` byte-size scaling (sizeof(half)/sizeof(float)) so coalesced kernels never report 4-element stride
     let ptxStrideElems = 1;
     const shlRe = /shl\.b32\s+%r\d+,\s*%r\d+,\s*(\d+)/g;
@@ -277,6 +283,8 @@ export function parsePtxEntries(ptxText, targetFile = null) {
       dp4aOps,
       addMulOps,
       condBranches,
+      globalAtomics,
+      hasDynamicSmem,
       ptxStrideElems,
       ptxParametricStride,
       ptxAsm: ptxLines.slice(0, 30),
@@ -649,6 +657,8 @@ export function matchCudaKernelPost(kernelEntry, buildResult) {
       asyncCopyOps: 0,
       tensorCoreOps: 0,
       dp4aOps: 0,
+      globalAtomics: 0,
+      condBranches: 0,
       ptxParametricStrideOps: 0,
       spillLines: [],
       fp64Lines: [],
@@ -667,6 +677,8 @@ export function matchCudaKernelPost(kernelEntry, buildResult) {
         out.asyncCopyOps += d.asyncCopyOps;
         out.tensorCoreOps += d.tensorCoreOps;
         out.dp4aOps += d.dp4aOps;
+        out.globalAtomics += d.globalAtomics || 0;
+        out.condBranches += d.condBranches || 0;
         out.ptxParametricStrideOps += d.ptxParametricStrideOps || 0;
         if (d.localSpillOps > 0) out.spillLines.push(ln);
         if (d.fp64Ops > 0) out.fp64Lines.push(ln);
@@ -679,6 +691,8 @@ export function matchCudaKernelPost(kernelEntry, buildResult) {
         out.asyncCopyOps = block.asyncCopyOps || 0;
         out.tensorCoreOps = block.tensorCoreOps || 0;
         out.dp4aOps = block.dp4aOps || 0;
+        out.globalAtomics = block.globalAtomics || 0;
+        out.condBranches = block.condBranches || 0;
         out.ptxParametricStrideOps = block.ptxParametricStride ? 1 : 0;
       }
       const inRangeAsm = (block.asmLines || []).filter(a => a.srcLine >= fnStart && a.srcLine <= fnEnd);
@@ -693,6 +707,8 @@ export function matchCudaKernelPost(kernelEntry, buildResult) {
       out.asyncCopyOps = block.asyncCopyOps || 0;
       out.tensorCoreOps = block.tensorCoreOps || 0;
       out.dp4aOps = block.dp4aOps || 0;
+      out.globalAtomics = block.globalAtomics || 0;
+      out.condBranches = block.condBranches || 0;
       out.ptxParametricStrideOps = block.ptxParametricStride ? 1 : 0;
       out.scopedAsmLines = block.asmLines || [];
     }
@@ -759,6 +775,9 @@ export function matchCudaKernelPost(kernelEntry, buildResult) {
   let asyncCopyOps = 0;
   let tensorCoreOps = 0;
   let dp4aOps = 0;
+  let globalAtomics = 0;
+  let condBranches = 0;
+  let ptxHasDynamicSmem = false;
   let ptxParametricStride = false;
   const spillLinesSet = new Set();
   const fp64LinesSet = new Set();
@@ -773,6 +792,9 @@ export function matchCudaKernelPost(kernelEntry, buildResult) {
     asyncCopyOps = Math.max(asyncCopyOps, d.asyncCopyOps);
     tensorCoreOps = Math.max(tensorCoreOps, d.tensorCoreOps);
     dp4aOps = Math.max(dp4aOps, d.dp4aOps);
+    globalAtomics = Math.max(globalAtomics, d.globalAtomics || 0);
+    condBranches = Math.max(condBranches, d.condBranches || 0);
+    if (sp.ptx?.hasDynamicSmem) ptxHasDynamicSmem = true;
     if (d.ptxParametricStrideOps > 0 || (cudaRole === 'global' && sp.ptx?.ptxParametricStride)) {
       ptxParametricStride = true;
     }
@@ -798,6 +820,8 @@ export function matchCudaKernelPost(kernelEntry, buildResult) {
   const fp64Lines = [...fp64LinesSet].sort((a, b) => a - b);
   const scalarizedGlobalLoad = Boolean(elemBytes <= 2 && vecGlobalLoads === 0 && asyncCopyOps === 0 && narrowGlobalLoads >= 4);
   const runtimeStrideKind = pre.runtimeStrideKind || (ptxParametricStride ? 'parametric-stride' : 'unit');
+  const hasDynamicSmem = Boolean(pre.shape === 'dynamic-shared' || pre.hasDynamicSmem || ptxHasDynamicSmem);
+  const hasDataDependentBranch = Boolean(pre.hasDataDependentBranch);
 
   let primary = 'mem-bw';
   if (spillBytes > 0) primary = 'reg-spill';
@@ -809,6 +833,7 @@ export function matchCudaKernelPost(kernelEntry, buildResult) {
   else if (sectorUtil < 0.5) primary = 'uncoalesced';
   else if (runtimeStrideKind === 'indirect-gather') primary = 'runtime-gather';
   else if (runtimeStrideKind === 'parametric-stride' || (ptxParametricStride && runtimeStrideKind !== 'definite-strided')) primary = 'runtime-stride';
+  else if (hasDataDependentBranch && condBranches > 0) primary = 'runtime-branch';
   else if (tensorCoreOps > 0 || arithIntensity >= 4.0) primary = 'compute';
 
   const specializations = allSpecs.slice(0, 8).map(s => ({
@@ -849,6 +874,9 @@ export function matchCudaKernelPost(kernelEntry, buildResult) {
     bankConflictWay,
     registers: worst.registers,
     smemBytes: worst.smemBytes,
+    hasDynamicSmem,
+    globalAtomics,
+    hasDataDependentBranch,
     barriers: worst.barriers,
     spillBytes,
     spillLines,

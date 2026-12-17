@@ -71,6 +71,37 @@ export function getCudaSmSpec(arch = 'sm_86') {
 }
 
 /**
+ * Computes theoretical SM warp occupancy accounting for registers, static SMEM, and runtime
+ * dynamic `extern __shared__` bytes (`> 48KB` flags `cudaFuncSetAttribute` opt-in requirement).
+ */
+export function computeCudaOccupancy({
+  arch = 'sm_86',
+  registers = 32,
+  staticSmemBytes = 0,
+  dynamicSmemBytes = 0,
+  blockThreads = 256
+} = {}) {
+  const smSpec = getCudaSmSpec(arch);
+  const warpsPerBlock = Math.max(1, Math.ceil((Number(blockThreads) || 256) / 32));
+  const regsPerThreadAligned = Math.max(8, Math.ceil((Number(registers) || 8) / 8) * 8);
+  const maxWarpsByRegs = Math.floor(smSpec.maxRegsPerSm / (regsPerThreadAligned * 32));
+  const totalSmemBytes = Math.max(0, (Number(staticSmemBytes) || 0) + (Number(dynamicSmemBytes) || 0));
+  const maxBlocksBySmem = totalSmemBytes > 0 ? Math.floor(smSpec.maxSmemBytes / totalSmemBytes) : Math.floor(smSpec.maxWarpsPerSm / warpsPerBlock);
+  const maxWarpsBySmem = totalSmemBytes > 0 ? maxBlocksBySmem * warpsPerBlock : smSpec.maxWarpsPerSm;
+  const activeWarps = Math.min(smSpec.maxWarpsPerSm, maxWarpsByRegs, maxWarpsBySmem);
+  const occupancyPct = Math.min(100, Math.max(0, Math.round((activeWarps / smSpec.maxWarpsPerSm) * 100)));
+  return {
+    occupancyPct,
+    activeWarps,
+    maxWarpsByRegs,
+    maxWarpsBySmem,
+    totalSmemBytes,
+    requiresOptInSmem: totalSmemBytes > 49152,
+    smSpec
+  };
+}
+
+/**
  * Computes dynamic hardware peak SIMD lanes from register bit-width and element byte-width:
  *   - ARM NEON fp32 (128b / 32b) -> 4
  *   - AVX2 fp64 (256b / 64b)     -> 4

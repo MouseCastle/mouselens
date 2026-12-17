@@ -21,6 +21,33 @@
     return Math.min(1, Math.max(1 / elemsPerLine, 1 / s));
   }
 
+  const SM_SPECS = {
+    sm_75: { maxWarpsPerSm: 32, maxRegsPerSm: 65536, maxSmemBytes: 65536 },
+    sm_80: { maxWarpsPerSm: 64, maxRegsPerSm: 65536, maxSmemBytes: 167936 },
+    sm_86: { maxWarpsPerSm: 48, maxRegsPerSm: 65536, maxSmemBytes: 102400 },
+    sm_89: { maxWarpsPerSm: 48, maxRegsPerSm: 65536, maxSmemBytes: 102400 },
+    sm_90: { maxWarpsPerSm: 64, maxRegsPerSm: 65536, maxSmemBytes: 233472 }
+  };
+
+  function computeDynamicSmemOccupancy(opts) {
+    const o = opts || {};
+    const key = String(o.arch || 'sm_86').toLowerCase().replace(/^compute_/, 'sm_');
+    const spec = SM_SPECS[key] || SM_SPECS.sm_86;
+    const warpsPerBlock = Math.max(1, Math.ceil((Number(o.blockThreads) || 256) / 32));
+    const regsAligned = Math.max(8, Math.ceil((Number(o.registers) || 8) / 8) * 8);
+    const maxWarpsByRegs = Math.floor(spec.maxRegsPerSm / (regsAligned * 32));
+    const totalSmemBytes = Math.max(0, (Number(o.staticSmemBytes) || 0) + (Number(o.dynamicSmemBytes) || 0));
+    const maxWarpsBySmem = totalSmemBytes > 0 ? Math.floor(spec.maxSmemBytes / totalSmemBytes) * warpsPerBlock : spec.maxWarpsPerSm;
+    const activeWarps = Math.min(spec.maxWarpsPerSm, maxWarpsByRegs, maxWarpsBySmem);
+    const occupancyPct = Math.min(100, Math.max(0, Math.round((activeWarps / spec.maxWarpsPerSm) * 100)));
+    return {
+      occupancyPct,
+      activeWarps,
+      totalSmemBytes,
+      requiresOptInSmem: totalSmemBytes > 49152
+    };
+  }
+
   function readPalette(doc) {
     const cs = getComputedStyle(doc.documentElement);
     const g = (k, fb) => cs.getPropertyValue(k).trim() || fb;
@@ -51,7 +78,9 @@
       dirty = false,
       overlap = false,
       assumedStrideElems = null,
-      measuredUtil = null
+      assumedDynamicSmemBytes = null,
+      measuredUtil = null,
+      measuredActiveLanes = null
     } = state;
     const targetKind = state.targetKind || (state.loop && state.loop.targetKind) || (pre.shape === 'gpu-map' || pre.shape === 'shared-tile' ? 'gpu' : 'cpu');
     const C = readPalette(canvas.ownerDocument || document);
@@ -186,10 +215,20 @@
         : (assumedStrideElems != null
           ? computeAssumedMemoryUtil(assumedStrideElems, pre.elemBytes || 4, 128)
           : baseSectorUtil);
-      const activeLanes = post.activeLanes != null ? post.activeLanes : 32;
-      const isDiv = bn.primary === 'warp-divergence';
+      const activeLanes = measuredActiveLanes != null
+        ? Math.max(1, Math.min(32, Number(measuredActiveLanes)))
+        : (post.activeLanes != null ? post.activeLanes : 32);
+      const isDiv = bn.primary === 'warp-divergence' || (measuredActiveLanes != null && activeLanes < 24);
       const isStrided = sectorUtil < 0.5;
       const isCompute = bn.primary === 'compute';
+      const dynOcc = assumedDynamicSmemBytes != null
+        ? computeDynamicSmemOccupancy({
+          arch: post.arch || 'sm_86',
+          registers: post.registers || 32,
+          staticSmemBytes: post.smemBytes || 0,
+          dynamicSmemBytes: assumedDynamicSmemBytes
+        })
+        : null;
 
       const totalBeats = isDiv ? 2 : (isStrided ? 8 : (isBank && bankWay > 1 ? 8 : 1));
       const beatDur = isCompute ? 0.35 : (totalBeats === 1 ? 0.7 : 0.42);
@@ -201,14 +240,16 @@
       const whatIfSuffix = measuredUtil != null
         ? ' [measured]'
         : (assumedStrideElems != null ? ' [what-if s=' + assumedStrideElems + ']' : '');
-      const costLabel = isBank
-        ? (bankWay > 1 ? bankWay + '-way serial on Bank 0  (baseline: 1-way)' : '1-way conflict-free across 32 banks  (baseline: 1-way)')
-        : (isStrided
-          ? 'tx ' + (beat + 1) + '/' + Math.max(2, Math.round(1 / Math.max(0.03125, sectorUtil))) + ' sectors for 1 warp' + whatIfSuffix
-          : (isDiv
-            ? 'pass ' + (beat + 1) + '/2 serialized  (baseline: 1× pass)'
-            : '1× 128B sector · 32/32 threads' + (whatIfSuffix || '  (baseline: 1× tx)')));
-      ctx.fillStyle = (isStrided || isDiv || (isBank && bankWay > 1)) ? C.orange : C.teal;
+      const costLabel = dynOcc
+        ? ('dyn smem ' + Math.round(dynOcc.totalSmemBytes / 1024) + 'KB · occ ' + dynOcc.occupancyPct + '%' + (dynOcc.requiresOptInSmem ? ' (>48KB opt-in!)' : ''))
+        : (isBank
+          ? (bankWay > 1 ? bankWay + '-way serial on Bank 0  (baseline: 1-way)' : '1-way conflict-free across 32 banks  (baseline: 1-way)')
+          : (isStrided
+            ? 'tx ' + (beat + 1) + '/' + Math.max(2, Math.round(1 / Math.max(0.03125, sectorUtil))) + ' sectors for 1 warp' + whatIfSuffix
+            : (isDiv
+              ? (measuredActiveLanes != null ? 'diverged ' + activeLanes.toFixed(1) + '/32w [measured]' : 'pass ' + (beat + 1) + '/2 serialized  (baseline: 1× pass)')
+              : '1× 128B sector · 32/32 threads' + (whatIfSuffix || '  (baseline: 1× tx)'))));
+      ctx.fillStyle = (isStrided || isDiv || (isBank && bankWay > 1) || (dynOcc && dynOcc.occupancyPct < 50)) ? C.orange : C.teal;
       ctx.fillText(costLabel, lx, 11);
 
       for (let i = 0; i < 32; i++) {
@@ -293,12 +334,14 @@
             : (Math.round(memEff * 100) + '% (' + Math.round(1 / Math.max(0.03125, memEff)) + '× tx)')
         },
         {
-          label: 'Warp',
-          frac: laneEff,
-          baseFrac: baseLaneEff,
-          color: laneEff >= 0.9 ? C.teal : C.orange,
-          textColor: laneEff >= 0.9 ? C.teal : C.orange,
-          valueText: activeLanes + '/32 (' + (isDiv ? '2× pass' : '1× pass') + ')'
+          label: dynOcc ? 'Occ' : 'Warp',
+          frac: dynOcc ? (dynOcc.occupancyPct / 100) : laneEff,
+          baseFrac: dynOcc ? null : baseLaneEff,
+          color: (dynOcc ? dynOcc.occupancyPct >= 50 : laneEff >= 0.9) ? C.teal : C.orange,
+          textColor: (dynOcc ? dynOcc.occupancyPct >= 50 : laneEff >= 0.9) ? C.teal : C.orange,
+          valueText: dynOcc
+            ? (dynOcc.occupancyPct + '% (' + Math.round(dynOcc.totalSmemBytes / 1024) + 'KB)')
+            : (activeLanes + '/32 (' + (isDiv ? (measuredActiveLanes != null ? 'measured' : '2× pass') : '1× pass') + ')')
         },
         {
           label: 'Roof',
@@ -532,5 +575,5 @@
     }
   }
 
-  return { SCOPE_WIDTH, SCOPE_HEIGHT, computeAssumedMemoryUtil, drawMicroScope };
+  return { SCOPE_WIDTH, SCOPE_HEIGHT, computeAssumedMemoryUtil, computeDynamicSmemOccupancy, drawMicroScope };
 });

@@ -44,7 +44,14 @@ export function loadOverlay(overlayPath) {
           runtimeUncoalesced: Boolean(e.runtimeUncoalesced),
           measuredSectorsPerReq: Number.isFinite(Number(e.measuredSectorsPerReq)) ? Number(e.measuredSectorsPerReq) : null,
           runtimeCacheMiss: Boolean(e.runtimeCacheMiss),
-          nonContiguousView: Boolean(e.nonContiguousView)
+          nonContiguousView: Boolean(e.nonContiguousView),
+          runtimeDiverged: Boolean(e.runtimeDiverged),
+          measuredActiveLanes: Number.isFinite(Number(e.measuredActiveLanes)) ? Number(e.measuredActiveLanes) : null,
+          dynamicSmemBytes: Number.isFinite(Number(e.dynamicSmemBytes ?? e.sharedMemBytes)) ? Math.max(0, Math.round(Number(e.dynamicSmemBytes ?? e.sharedMemBytes))) : 0,
+          gridBlocks: Number.isFinite(Number(e.gridBlocks)) ? Math.round(Number(e.gridBlocks)) : null,
+          blockThreads: Number.isFinite(Number(e.blockThreads)) ? Math.round(Number(e.blockThreads)) : null,
+          tinyGrid: Boolean(e.tinyGrid),
+          dynSmemCliff: Boolean(e.dynSmemCliff)
         };
       });
     return {

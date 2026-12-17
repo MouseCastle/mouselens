@@ -107,7 +107,7 @@ export {
   writeOverlayJson
 } from './importers.mjs';
 export { isAbortError } from './proc.mjs';
-export { IR_SCHEMA_VERSION, TARGET_PROFILES, CUDA_SM_SPECS, getCudaSmSpec, computeIdealLanes, hashSource, computeMemUtil, isCudaFile, detectTargetKind } from './ir.mjs';
+export { IR_SCHEMA_VERSION, TARGET_PROFILES, CUDA_SM_SPECS, getCudaSmSpec, computeCudaOccupancy, computeIdealLanes, hashSource, computeMemUtil, isCudaFile, detectTargetKind } from './ir.mjs';
 
 function selectCpuAdapter({ compiler = 'auto', compileCtx = null, msvcPath = '', clangPath = '', gccPath = '' } = {}) {
   if (compiler && compiler !== 'auto') return compiler;

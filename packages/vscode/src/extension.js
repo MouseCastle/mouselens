@@ -386,8 +386,18 @@ async function activate(context) {
       const ov = overlay ? core.matchOverlayForLine(overlay, editor.document.fileName, lnIdx + 1, wsRoot, docText) : null;
       const rtKind = st.pre?.runtimeStrideKind || st.post?.runtimeStrideKind || 'unit';
       const isRuntimeAmbiguous = rtKind === 'parametric-stride' || rtKind === 'indirect-gather';
-      const hasMeasuredRuntime = Boolean(ov && (ov.runtimeUncoalesced || ov.runtimeCacheMiss));
+      const isRuntimeBranch = st.targetKind === 'gpu' && st.post?.bottleneck?.primary === 'runtime-branch';
+      const hasMeasuredRuntime = Boolean(ov && (ov.runtimeUncoalesced || ov.runtimeCacheMiss || ov.runtimeDiverged || (ov.dynamicSmemBytes > 0 && st.post?.hasDynamicSmem)));
       const measuredUtil = computeMeasuredUtilFromOverlay(ov);
+      const measuredActiveLanes = (ov && ov.runtimeDiverged && ov.measuredActiveLanes > 0) ? ov.measuredActiveLanes : null;
+      const measuredDynOcc = (ov && ov.dynamicSmemBytes > 0 && st.targetKind === 'gpu' && st.post)
+        ? core.computeCudaOccupancy({
+          arch: st.post.arch || getConfig().cudaArch || 'sm_86',
+          registers: st.post.registers || 32,
+          staticSmemBytes: st.post.smemBytes || 0,
+          dynamicSmemBytes: ov.dynamicSmemBytes
+        })
+        : null;
 
       if (ov && !ov.critical && !hasMeasuredRuntime) {
         offCritRanges.push({ range, renderOptions: { after: { contentText: core.formatOverlayBadge(ov) } } });
@@ -408,22 +418,30 @@ async function activate(context) {
           ? `${ovPrefix}ℹ ${st.post.activeLanes}/32w · ${st.post.registers}r · [strided:intentional · mem ${Math.round((st.post.sectorUtil ?? 1) * 100)}%]${pinTag}`
           : `${ovPrefix}ℹ ${st.post.lanes}× · ${st.post.stepBytes}B · [strided:intentional · mem ${Math.round((st.post.cacheUtil ?? 1) * 100)}%]${pinTag}`;
         infoRanges.push({ range, renderOptions: { after: { contentText: txt } } });
-      } else if (isRuntimeAmbiguous && !hasMeasuredRuntime) {
+      } else if ((isRuntimeAmbiguous || isRuntimeBranch) && !hasMeasuredRuntime) {
         const pinTag = st.hasBaseline ? (st.baselineSource === 'git-head' ? ' · 📌HEAD' : ' · 📌') : '';
         const ovPrefix = ov ? `${core.formatOverlayBadge(ov)} · ` : '';
         const sym = st.pre?.strideSymbol || 's';
-        const rtTag = rtKind === 'indirect-gather' ? `runtime-gather:${sym}` : `runtime-stride:${sym}`;
+        const rtTag = isRuntimeBranch
+          ? 'runtime-branch'
+          : (rtKind === 'indirect-gather' ? `runtime-gather:${sym}` : `runtime-stride:${sym}`);
         const txt = st.targetKind === 'gpu'
           ? `${ovPrefix}? ${st.post.activeLanes}/32w · ${st.post.registers}r · [${rtTag}]${pinTag}`
           : `${ovPrefix}? ${st.post.lanes}× · ${st.post.vecCode} · [${rtTag} · assume s=1|s>1]${pinTag}`;
         infoRanges.push({ range, renderOptions: { after: { contentText: txt } } });
       } else if (st.targetKind === 'gpu') {
-        const bn = hasMeasuredRuntime ? 'uncoalesced:measured' : (st.post.bottleneck ? st.post.bottleneck.primary : 'mem-bw');
+        const bn = ov?.runtimeUncoalesced
+          ? 'uncoalesced:measured'
+          : (ov?.runtimeDiverged ? 'diverged:measured' : (st.post.bottleneck ? st.post.bottleneck.primary : 'mem-bw'));
         const pinTag = st.hasBaseline ? (st.baselineSource === 'git-head' ? ' · 📌HEAD' : ' · 📌') : '';
         const tcTag = st.post.usesTensorCore ? ' · TC' : '';
         const memTag = measuredUtil != null ? ` · mem ${Math.round(measuredUtil * 100)}%` : '';
+        const occTag = measuredDynOcc
+          ? ` · occ ${measuredDynOcc.occupancyPct}% (${Math.round(measuredDynOcc.totalSmemBytes / 1024)}KB)`
+          : (st.post.hasDynamicSmem ? ` · occ ${st.post.occupancyPct}%*` : '');
+        const warpTxt = measuredActiveLanes != null ? `${measuredActiveLanes.toFixed(1)}/32w` : `${st.post.activeLanes}/32w`;
         const ovPrefix = ov ? `${core.formatOverlayBadge(ov)} · ` : '';
-        const txt = `${ovPrefix}${isBadBottleneck(bn) ? '⚠' : '⚡'} ${st.post.activeLanes}/32w · ${st.post.registers}r${tcTag}${memTag} · [${bn}]${pinTag}`;
+        const txt = `${ovPrefix}${isBadBottleneck(bn) ? '⚠' : '⚡'} ${warpTxt} · ${st.post.registers}r${tcTag}${occTag}${memTag} · [${bn}]${pinTag}`;
         (ov ? critRanges : (isBadBottleneck(bn) ? warnRanges : okRanges)).push({ range, renderOptions: { after: { contentText: txt } } });
       } else {
         const bn = hasMeasuredRuntime ? 'cache-miss:measured' : (st.post.bottleneck ? st.post.bottleneck.primary : '');
@@ -431,10 +449,14 @@ async function activate(context) {
         const bad = hasMeasuredRuntime || st.post.lanes < idealLanes || isBadBottleneck(bn);
         const pinTag = st.hasBaseline ? (st.baselineSource === 'git-head' ? ' · 📌HEAD' : ' · 📌') : '';
         const memTag = measuredUtil != null ? ` · mem ${Math.round(measuredUtil * 100)}%` : '';
+        const vl = st.post.versionedLoop;
+        const guardTag = (st.post.lanes > 1 && vl && vl.dualLoop && (!st.pre.restrict || vl.minVectorTripCount >= 16))
+          ? ` · [guarded: N≥${vl.minVectorTripCount}${!st.pre.restrict ? ' · alias' : ''}]`
+          : '';
         const ovPrefix = ov ? `${core.formatOverlayBadge(ov)} · ` : '';
         const txt = bad
-          ? `${ovPrefix}⚠ ${st.post.lanes}× · ${st.post.stepBytes}B · ${st.post.vecCode}${st.post.vecReason ? ':' + st.post.vecReason : ''}${memTag} · [${bn}]${pinTag}`
-          : `${ovPrefix}⚡ ${st.post.lanes}× · ${st.post.stepBytes}B · ${st.post.vecCode} · [${bn}]${pinTag}`;
+          ? `${ovPrefix}⚠ ${st.post.lanes}× · ${st.post.stepBytes}B · ${st.post.vecCode}${st.post.vecReason ? ':' + st.post.vecReason : ''}${memTag} · [${bn}]${guardTag}${pinTag}`
+          : `${ovPrefix}⚡ ${st.post.lanes}× · ${st.post.stepBytes}B · ${st.post.vecCode} · [${bn}]${guardTag}${pinTag}`;
         (ov ? critRanges : (bad ? warnRanges : okRanges)).push({ range, renderOptions: { after: { contentText: txt } } });
       }
     }
@@ -495,14 +517,23 @@ async function activate(context) {
     const ln = editor.selection.active.line + 1;
     const st = findLoopAtLine(editor.document, ln);
     let measuredUtil = null;
+    let measuredActiveLanes = null;
+    let measuredDynamicSmemBytes = null;
     if (st) {
       const ovCtx = getOverlayForDoc(editor.document);
       const ov = ovCtx && ovCtx.overlay
         ? core.matchOverlayForLine(ovCtx.overlay, editor.document.fileName, st.loop?.source?.innerLoopLine || ln, ovCtx.root, editor.document.getText())
         : null;
       measuredUtil = resolveOverlayMeasuredUtil(ov);
+      if (ov && ov.runtimeDiverged && ov.measuredActiveLanes > 0) measuredActiveLanes = ov.measuredActiveLanes;
+      if (ov && ov.dynamicSmemBytes > 0) measuredDynamicSmemBytes = ov.dynamicSmemBytes;
     }
-    scopeWebview.postMessage({ type: 'state', profile: activeProfile, cursorLine: ln, state: st ? { ...st, measuredUtil } : null });
+    scopeWebview.postMessage({
+      type: 'state',
+      profile: activeProfile,
+      cursorLine: ln,
+      state: st ? { ...st, measuredUtil, measuredActiveLanes, assumedDynamicSmemBytes: measuredDynamicSmemBytes } : null
+    });
   }
 
   // 1. Hover Provider (C/C++/CUDA + Python Runtime Overlay Hover SVG)
@@ -554,7 +585,9 @@ async function activate(context) {
           dirty: st.dirty,
           dark: isDark,
           targetKind: st.targetKind,
-          measuredUtil: resolveOverlayMeasuredUtil(ovEntry)
+          measuredUtil: resolveOverlayMeasuredUtil(ovEntry),
+          measuredActiveLanes: (ovEntry && ovEntry.runtimeDiverged && ovEntry.measuredActiveLanes > 0) ? ovEntry.measuredActiveLanes : null,
+          assumedDynamicSmemBytes: (ovEntry && ovEntry.dynamicSmemBytes > 0) ? ovEntry.dynamicSmemBytes : null
         });
 
         const md = new vscode.MarkdownString();
@@ -566,10 +599,20 @@ async function activate(context) {
           postChip = `\`POST: stale\` · [⚡ Compile](command:mouselens.compileCurrent)`;
         } else if (st.targetKind === 'gpu') {
           const bn = st.post.bottleneck ? st.post.bottleneck.primary : 'mem-bw';
-          postChip = `\`GPU ${st.gpuArch}: ${st.post.activeLanes}/32w · ${st.post.registers} regs · occ ${st.post.occupancyPct}% · [${bn}]\``;
+          const occVal = (ovEntry && ovEntry.dynamicSmemBytes > 0)
+            ? core.computeCudaOccupancy({ arch: st.gpuArch, registers: st.post.registers, staticSmemBytes: st.post.smemBytes, dynamicSmemBytes: ovEntry.dynamicSmemBytes }).occupancyPct
+            : st.post.occupancyPct;
+          const warpDisp = (ovEntry && ovEntry.runtimeDiverged && ovEntry.measuredActiveLanes > 0)
+            ? `${ovEntry.measuredActiveLanes.toFixed(1)}/32w`
+            : `${st.post.activeLanes}/32w`;
+          postChip = `\`GPU ${st.gpuArch}: ${warpDisp} · ${st.post.registers} regs · occ ${occVal}%${st.post.hasDynamicSmem && !(ovEntry && ovEntry.dynamicSmemBytes > 0) ? '*' : ''} · [${bn}]\``;
         } else {
           const bn = st.post.bottleneck ? st.post.bottleneck.primary : 'mem-bw';
-          postChip = `\`POST: ${st.post.lanes}× (${st.post.regBits}b) · ${st.post.vecCode}${st.post.vecReason ? ':' + st.post.vecReason : ''} · [${bn}]\` · [/${activeProfile === 'fast' ? 'fp:precise' : 'fp:fast'}](command:mouselens.toggleProfile)`;
+          const vl = st.post.versionedLoop;
+          const guardChip = (st.post.lanes > 1 && vl && vl.dualLoop)
+            ? ` · [guarded: N≥${vl.minVectorTripCount}${!st.pre.restrict ? ' · alias' : ''}]`
+            : '';
+          postChip = `\`POST: ${st.post.lanes}× (${st.post.regBits}b) · ${st.post.vecCode}${st.post.vecReason ? ':' + st.post.vecReason : ''} · [${bn}]${guardChip}\` · [/${activeProfile === 'fast' ? 'fp:precise' : 'fp:fast'}](command:mouselens.toggleProfile)`;
         }
 
         const deltaChip = st.delta
@@ -704,6 +747,13 @@ async function activate(context) {
           <button data-s="8">s=8 Strided</button>
           <button data-s="16">Scatter</button>
         </div>
+        <div class="whatif" id="smemBar">
+          <span>Dyn SMEM:</span>
+          <button data-smem="0">0KB</button>
+          <button data-smem="32768">32KB</button>
+          <button data-smem="65536">64KB</button>
+          <button data-smem="98304">96KB</button>
+        </div>
         <canvas id="cv" width="396" height="164"></canvas>
         <pre class="asm" id="asmBox"></pre>
         <script>${vizJs}</script>
@@ -719,7 +769,9 @@ async function activate(context) {
           const asmBox = document.getElementById('asmBox');
           const whatifBar = document.getElementById('whatifBar');
           const whatifBtns = Array.from(whatifBar.querySelectorAll('button[data-s]'));
-          let curState = null, curProfile = 'precise', curLine = 0, showAsm = false, overlap = false, assumedStride = null;
+          const smemBar = document.getElementById('smemBar');
+          const smemBtns = Array.from(smemBar.querySelectorAll('button[data-smem]'));
+          let curState = null, curProfile = 'precise', curLine = 0, showAsm = false, overlap = false, assumedStride = null, assumedDynSmem = null;
           let raf = null, simT = 0, lastT = 0, lastD = 0;
 
           function renderAsmBox(post) {
@@ -750,7 +802,16 @@ async function activate(context) {
               assumedStride = (assumedStride === s) ? null : s;
               simT = 0;
               syncUi();
-              if (curState) window.MouseLensScope.drawMicroScope(cv, { ...curState, overlap, assumedStrideElems: assumedStride }, simT);
+              if (curState) window.MouseLensScope.drawMicroScope(cv, { ...curState, overlap, assumedStrideElems: assumedStride, assumedDynamicSmemBytes: assumedDynSmem }, simT);
+            });
+          });
+          smemBtns.forEach(btn => {
+            btn.addEventListener('click', () => {
+              const b = parseInt(btn.getAttribute('data-smem'), 10);
+              assumedDynSmem = (assumedDynSmem === b) ? null : b;
+              simT = 0;
+              syncUi();
+              if (curState) window.MouseLensScope.drawMicroScope(cv, { ...curState, overlap, assumedStrideElems: assumedStride, assumedDynamicSmemBytes: assumedDynSmem }, simT);
             });
           });
 
@@ -770,6 +831,7 @@ async function activate(context) {
               aliasBtn.style.display = 'none';
               asmBtn.style.display = 'none';
               whatifBar.classList.remove('show');
+              smemBar.classList.remove('show');
               asmBox.classList.remove('open');
               cBtn.classList.remove('cta');
               return;
@@ -777,8 +839,11 @@ async function activate(context) {
             const { pre, post, dirty } = curState;
             const rtKind = (pre && pre.runtimeStrideKind) || (post && post.runtimeStrideKind) || 'unit';
             const showWhatIf = (rtKind === 'parametric-stride' || rtKind === 'indirect-gather') && curState.measuredUtil == null;
+            const showDynSmem = Boolean(isGpu && ((pre && (pre.hasDynamicSmem || pre.shape === 'dynamic-shared')) || (post && post.hasDynamicSmem)));
             whatifBar.classList.toggle('show', showWhatIf);
+            smemBar.classList.toggle('show', showDynSmem);
             whatifBtns.forEach(btn => btn.classList.toggle('on', parseInt(btn.getAttribute('data-s'), 10) === assumedStride));
+            smemBtns.forEach(btn => btn.classList.toggle('on', parseInt(btn.getAttribute('data-smem'), 10) === assumedDynSmem));
             cBtn.classList.toggle('cta', dirty || !post);
             if (dirty || !post) {
               hdr.textContent = 'PRE · ' + pre.shape + (pre.dims === 2 ? ' 2D-' + pre.layoutOrder : ' s' + pre.strideElems);
@@ -816,7 +881,10 @@ async function activate(context) {
               curLine = e.data.cursorLine || 0;
               const prevId = curState ? curState.id : null;
               curState = e.data.state;
-              if (!curState || curState.id !== prevId) { simT = 0; overlap = false; assumedStride = null; }
+              if (!curState || curState.id !== prevId) {
+                simT = 0; overlap = false; assumedStride = null;
+                assumedDynSmem = curState && curState.assumedDynamicSmemBytes != null ? curState.assumedDynamicSmemBytes : null;
+              }
               syncUi();
               if (curState && !raf) { lastT = 0; lastD = 0; raf = requestAnimationFrame(tick); }
             }
@@ -827,7 +895,7 @@ async function activate(context) {
             simT += Math.min(0.06, (ts - lastT) / 1000); lastT = ts;
             if (ts - lastD >= 33) {
               lastD = ts;
-              window.MouseLensScope.drawMicroScope(cv, { ...curState, overlap, assumedStrideElems: assumedStride }, simT);
+              window.MouseLensScope.drawMicroScope(cv, { ...curState, overlap, assumedStrideElems: assumedStride, assumedDynamicSmemBytes: assumedDynSmem }, simT);
             }
             raf = requestAnimationFrame(tick);
           }

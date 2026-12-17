@@ -163,7 +163,9 @@ export function matchGccLoopPost(loopEntry, buildResult) {
   const stepBytes = strideElems * elemBytes;
   const cacheUtil = computeMemUtil(strideElems, elemBytes, 64);
 
-  const loopAsm = analyzeLoopDwarfAsm(buildResult.parsedAsm, [lStart, lEnd], elemBytes);
+  const loopAsm = analyzeLoopDwarfAsm(buildResult.parsedAsm, [lStart, lEnd], elemBytes, {
+    restrict: loopEntry.preCompile?.restrict !== false
+  });
 
   const lanes = vec?.vecBytes
     ? Math.max(1, Math.round(vec.vecBytes / elemBytes))
@@ -199,6 +201,7 @@ export function matchGccLoopPost(loopEntry, buildResult) {
     strideElems,
     cacheUtil,
     guardBranches,
+    versionedLoop: loopAsm?.versionedLoop || null,
     hasFma: Boolean(loopAsm?.hasFma),
     hasBranchlessMask: Boolean(loopAsm?.hasBranchlessMask),
     hasHorizontalMerge: loopEntry.preCompile.shape === 'reduce' && lanes > 1,

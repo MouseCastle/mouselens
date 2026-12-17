@@ -64,9 +64,36 @@ function extractHeaderUnit(header) {
   return m ? m[1].trim() : '';
 }
 
+function bytesFromUnit(val, unitRaw = '') {
+  const u = String(unitRaw || '').trim().toLowerCase();
+  if (u === 'kb' || u === 'kbyte' || u === 'kbytes' || u === 'kilobyte' || u === 'kilobytes') return Math.round(val * 1024);
+  if (u === 'mb' || u === 'mbyte' || u === 'mbytes') return Math.round(val * 1024 * 1024);
+  return Math.round(val);
+}
+
+function parseDimProduct(val) {
+  if (Array.isArray(val)) {
+    const nums = val.map(Number).filter(n => Number.isFinite(n) && n > 0);
+    return nums.length > 0 ? nums.reduce((a, b) => a * b, 1) : null;
+  }
+  if (typeof val === 'number' && Number.isFinite(val) && val > 0) return Math.round(val);
+  const s = String(val || '').trim();
+  if (!s) return null;
+  const parts = s.replace(/[()[\]]/g, '').split(/[,x×\s]+/).map(Number).filter(n => Number.isFinite(n) && n > 0);
+  return parts.length > 0 ? parts.reduce((a, b) => a * b, 1) : null;
+}
+
 function classifyNcuMetric(metricNameLower) {
   const m = metricNameLower;
   if (m.includes('gpu__time_duration') || m === 'duration' || /\bduration\b/.test(m)) return 'duration';
+  if (
+    m.includes('smsp__thread_inst_executed_per_inst_executed') ||
+    m.includes('active threads per warp') ||
+    m.includes('warp execution efficiency')
+  ) return 'active_threads_per_warp';
+  if (m.includes('lts__t_sectors_op_atom') || m.includes('stall_lg_throttle')) return 'atomic_stall';
+  if (m === 'grid size' || m.includes('launch__grid_size')) return 'grid_size';
+  if (m.includes('dynamic shared memory') || m.includes('launch__shared_mem_per_block_dynamic')) return 'dynamic_smem';
   if (
     m.includes('l1tex__average_t_sectors_per_request_pipe_lsu_mem_global_op_ld') ||
     m.includes('global load sectors/request') ||
@@ -253,6 +280,10 @@ export function parseNcuCsv(csvText, {
         stSectorsPerReq: null,
         excessiveSectors: null,
         totalSectors: null,
+        activeThreadsPerWarp: null,
+        atomicStallVal: null,
+        gridBlocks: null,
+        dynamicSmemBytes: null,
         stall: ''
       });
     }
@@ -268,12 +299,18 @@ export function parseNcuCsv(csvText, {
       const rawMetric = cols[metricCol];
       const mName = rawMetric.toLowerCase();
       const unit = unitCol !== -1 ? (cols[unitCol] || '') : '';
-      const val = toNum(cols[valueCol]);
+      const rawVal = cols[valueCol];
+      const val = toNum(rawVal);
       if (!kName) continue;
       const rec = ensure(kName);
+      const kind = classifyNcuMetric(mName);
+      if (kind === 'grid_size') {
+        const gb = parseDimProduct(rawVal);
+        if (gb != null) rec.gridBlocks = gb;
+        continue;
+      }
       if (!Number.isFinite(val)) continue;
 
-      const kind = classifyNcuMetric(mName);
       if (kind === 'duration') {
         rec.durationUs = (rec.durationUs || 0) + durationToUs(val, unit);
       } else if (kind === 'dram') {
@@ -282,6 +319,12 @@ export function parseNcuCsv(csvText, {
         rec.smPct = val;
       } else if (kind === 'tensor') {
         rec.tcPct = val;
+      } else if (kind === 'active_threads_per_warp') {
+        rec.activeThreadsPerWarp = rec.activeThreadsPerWarp === null ? val : Math.min(rec.activeThreadsPerWarp, val);
+      } else if (kind === 'atomic_stall') {
+        rec.atomicStallVal = Math.max(rec.atomicStallVal || 0, val);
+      } else if (kind === 'dynamic_smem') {
+        rec.dynamicSmemBytes = Math.max(rec.dynamicSmemBytes || 0, bytesFromUnit(val, unit));
       } else if (kind === 'ld_sectors_per_req') {
         rec.ldSectorsPerReq = Math.max(rec.ldSectorsPerReq || 0, val);
       } else if (kind === 'st_sectors_per_req') {
@@ -327,12 +370,20 @@ export function parseNcuCsv(csvText, {
       const rec = ensure(kName);
       for (const ck of colKinds) {
         if (!ck.kind || ck.kind === 'name' || ck.idx >= cols.length) continue;
+        if (ck.kind === 'grid_size') {
+          const gb = parseDimProduct(cols[ck.idx]);
+          if (gb != null) rec.gridBlocks = gb;
+          continue;
+        }
         const val = toNum(cols[ck.idx]);
         if (!Number.isFinite(val)) continue;
         if (ck.kind === 'duration') rec.durationUs = (rec.durationUs || 0) + durationToUs(val, ck.unit);
         else if (ck.kind === 'dram') rec.dramPct = val;
         else if (ck.kind === 'sm') rec.smPct = val;
         else if (ck.kind === 'tensor') rec.tcPct = val;
+        else if (ck.kind === 'active_threads_per_warp') rec.activeThreadsPerWarp = rec.activeThreadsPerWarp === null ? val : Math.min(rec.activeThreadsPerWarp, val);
+        else if (ck.kind === 'atomic_stall') rec.atomicStallVal = Math.max(rec.atomicStallVal || 0, val);
+        else if (ck.kind === 'dynamic_smem') rec.dynamicSmemBytes = Math.max(rec.dynamicSmemBytes || 0, bytesFromUnit(val, ck.unit));
         else if (ck.kind === 'ld_sectors_per_req') rec.ldSectorsPerReq = Math.max(rec.ldSectorsPerReq || 0, val);
         else if (ck.kind === 'st_sectors_per_req') rec.stSectorsPerReq = Math.max(rec.stSectorsPerReq || 0, val);
         else if (ck.kind === 'excessive_sectors') rec.excessiveSectors = (rec.excessiveSectors || 0) + val;
@@ -353,7 +404,11 @@ export function parseNcuCsv(csvText, {
   let anyMatchedMetric = false;
   for (const r of kernels.values()) {
     if (r.durationUs !== null) { totalDur += r.durationUs; anyMatchedMetric = true; }
-    if (r.dramPct !== null || r.smPct !== null || r.tcPct !== null || r.ldSectorsPerReq !== null || r.stSectorsPerReq !== null || r.excessiveSectors !== null) {
+    if (
+      r.dramPct !== null || r.smPct !== null || r.tcPct !== null ||
+      r.ldSectorsPerReq !== null || r.stSectorsPerReq !== null || r.excessiveSectors !== null ||
+      r.activeThreadsPerWarp !== null || r.atomicStallVal !== null || r.dynamicSmemBytes !== null
+    ) {
       anyMatchedMetric = true;
     }
   }
@@ -373,6 +428,8 @@ export function parseNcuCsv(csvText, {
       : (excessRatio >= 0.30
         ? Number(Math.min(32, (r.totalSectors / Math.max(1, r.totalSectors - r.excessiveSectors)) * 4).toFixed(1))
         : null);
+    const runtimeDiverged = Boolean(r.activeThreadsPerWarp !== null && r.activeThreadsPerWarp < 24.0);
+    const measuredActiveLanes = r.activeThreadsPerWarp !== null ? Number(r.activeThreadsPerWarp.toFixed(1)) : null;
 
     if (runtimeUncoalesced) {
       tags.push(
@@ -380,6 +437,14 @@ export function parseNcuCsv(csvText, {
           ? `uncoalesced ${worstSectPerReq.toFixed(1)} sect/req`
           : `uncoalesced ${Math.round(excessRatio * 100)}% excess sectors`
       );
+    }
+    if (runtimeDiverged) tags.push(`diverged ${measuredActiveLanes.toFixed(1)}/32w`);
+    if (r.atomicStallVal !== null && r.atomicStallVal >= 20) tags.push('atomic-contention');
+    if (r.dynamicSmemBytes !== null && r.dynamicSmemBytes >= 49152) {
+      tags.push(`⚠ smem ${Math.round(r.dynamicSmemBytes / 1024)}KB`);
+    }
+    if (r.gridBlocks !== null && r.gridBlocks > 0 && r.gridBlocks <= 24 && (pctTime === null || pctTime >= 10)) {
+      tags.push(`⚠ tiny-grid ${r.gridBlocks} blks`);
     }
     if (r.tcPct !== null && r.tcPct >= 10) tags.push(`TC ${Math.round(r.tcPct)}%`);
     if (r.dramPct !== null && r.smPct !== null) {
@@ -402,6 +467,18 @@ export function parseNcuCsv(csvText, {
     if (runtimeUncoalesced) {
       entry.runtimeUncoalesced = true;
       if (measuredSectorsPerReq != null) entry.measuredSectorsPerReq = measuredSectorsPerReq;
+    }
+    if (runtimeDiverged) {
+      entry.runtimeDiverged = true;
+      entry.measuredActiveLanes = measuredActiveLanes;
+    }
+    if (r.dynamicSmemBytes !== null && r.dynamicSmemBytes > 0) {
+      entry.dynamicSmemBytes = r.dynamicSmemBytes;
+      if (r.dynamicSmemBytes >= 49152) entry.dynSmemCliff = true;
+    }
+    if (r.gridBlocks !== null && r.gridBlocks > 0) {
+      entry.gridBlocks = r.gridBlocks;
+      if (r.gridBlocks <= 24 && (pctTime === null || pctTime >= 10)) entry.tinyGrid = true;
     }
     entries.push(entry);
   }
@@ -572,7 +649,11 @@ export function parseKinetoTrace(jsonText, { criticalThresholdPct = 5.0 } = {}) 
     const corrId = corrRaw !== undefined && corrRaw !== null ? String(corrRaw) : null;
 
     if (cat.includes('kernel') || cat === 'gpu_memcpy' || cat === 'gpu_memset') {
-      gpuKernels.push({ corrId, dur, name });
+      const gridBlocks = parseDimProduct(ev.args?.grid);
+      const blockThreads = parseDimProduct(ev.args?.block);
+      const smemRaw = ev.args?.['shared memory'] ?? ev.args?.shared_memory ?? ev.args?.dynamic_shared_memory;
+      const sharedMemBytes = Number.isFinite(Number(smemRaw)) ? Math.max(0, Math.round(Number(smemRaw))) : 0;
+      gpuKernels.push({ corrId, dur, name, gridBlocks, blockThreads, sharedMemBytes });
       totalCpuOrGpuEvents++;
     } else if (cat.includes('cuda_runtime') || cat.includes('cuda_driver') || cat.includes('cpu_op')) {
       const isSync = /synchronize|streamwait|device_sync/i.test(name);
@@ -634,6 +715,9 @@ export function parseKinetoTrace(jsonText, { criticalThresholdPct = 5.0 } = {}) 
         cpuUs: 0,
         contigCopyUs: 0,
         nonContiguousInput: false,
+        gridBlocks: null,
+        blockThreads: null,
+        sharedMemBytes: 0,
         syncs: 0
       });
     }
@@ -650,6 +734,15 @@ export function parseKinetoTrace(jsonText, { criticalThresholdPct = 5.0 } = {}) 
     if (frame) {
       const rec = touch(frame);
       rec.gpuUs += k.dur;
+      if (k.gridBlocks != null && (rec.gridBlocks === null || k.gridBlocks < rec.gridBlocks)) {
+        rec.gridBlocks = k.gridBlocks;
+      }
+      if (k.blockThreads != null && (rec.blockThreads === null || k.blockThreads < rec.blockThreads)) {
+        rec.blockThreads = k.blockThreads;
+      }
+      if (k.sharedMemBytes > rec.sharedMemBytes) {
+        rec.sharedMemBytes = k.sharedMemBytes;
+      }
     }
   }
 
@@ -690,10 +783,14 @@ export function parseKinetoTrace(jsonText, { criticalThresholdPct = 5.0 } = {}) 
     const primaryUs = totalGpuUs > 0 ? rec.gpuUs : rec.cpuUs;
     if (totalGpuUs > 0 && rec.gpuUs === 0 && rec.syncs === 0 && !flagNonContig) continue;
     const pctTime = Number(Math.min(100, (primaryUs / denom) * 100).toFixed(1));
+    const tinyGrid = Boolean(totalGpuUs > 0 && pctTime >= 10 && rec.gridBlocks !== null && rec.gridBlocks > 0 && rec.gridBlocks <= 24);
+    const dynSmemCliff = Boolean(rec.sharedMemBytes >= 49152);
     const tags = [];
     if (totalGpuUs > 0) tags.push(`GPU ${Math.round(pctTime)}%`);
     else tags.push(`CPU ${Math.round(pctTime)}%`);
     if (rec.syncs > 0) tags.push('sync');
+    if (tinyGrid) tags.push(`⚠ tiny-grid ${rec.gridBlocks} blks`);
+    if (dynSmemCliff) tags.push(`⚠ smem ${(rec.sharedMemBytes / 1024).toFixed(0)}KB`);
     if (flagNonContig) tags.push('⚠ non-contiguous view -> .contiguous() copy');
     if (rec.func) tags.push(rec.func);
 
@@ -702,10 +799,18 @@ export function parseKinetoTrace(jsonText, { criticalThresholdPct = 5.0 } = {}) 
       line: rec.line,
       func: rec.func,
       pctTime,
-      critical: pctTime >= criticalThresholdPct || rec.syncs > 0 || flagNonContig,
+      critical: pctTime >= criticalThresholdPct || rec.syncs > 0 || flagNonContig || tinyGrid || dynSmemCliff,
       tag: tags.join(' · ')
     };
     if (flagNonContig) entry.nonContiguousView = true;
+    if (rec.gridBlocks !== null) entry.gridBlocks = rec.gridBlocks;
+    if (rec.blockThreads !== null) entry.blockThreads = rec.blockThreads;
+    if (rec.sharedMemBytes > 0) {
+      entry.sharedMemBytes = rec.sharedMemBytes;
+      entry.dynamicSmemBytes = rec.sharedMemBytes;
+    }
+    if (tinyGrid) entry.tinyGrid = true;
+    if (dynSmemCliff) entry.dynSmemCliff = true;
     entries.push(entry);
   }
 

@@ -22,6 +22,7 @@ import {
   TARGET_PROFILES,
   CUDA_SM_SPECS,
   getCudaSmSpec,
+  computeCudaOccupancy,
   computeIdealLanes,
   resolveCompileContext,
   extractCompileFlags,
@@ -64,7 +65,8 @@ import {
   renderHoverSvgDataUri,
   renderOverlayHoverSvg,
   renderOverlayHoverSvgDataUri,
-  computeAssumedMemoryUtil
+  computeAssumedMemoryUtil,
+  computeDynamicSmemOccupancy
 } from '../packages/viz/micro-svg.mjs';
 import { startServer } from '../packages/cli/mouselens.mjs';
 import { buildVsix } from '../scripts/package-vsix.mjs';
@@ -2233,5 +2235,187 @@ describe('mouselens v0.6.0 · Zero-Touch Runtime Stride, Provenance, What-If & H
     const gpuPre = { shape: 'gpu-map', dims: 1, strideElems: 1, strideBytes: 4, elemBytes: 4, runtimeStrideKind: 'parametric-stride', strideSymbol: 's' };
     const gpuPreS8 = renderHoverSvg({ pre: gpuPre, post: null, dirty: true, targetKind: 'gpu', assumedStrideElems: 8 });
     assert.match(gpuPreS8, /PRE · stride 32B · 88% wasted \(assumed s=8\)/);
+  });
+});
+
+describe('mouselens v0.7.0 · Loop Versioning, Dynamic-SMEM What-If, Data-Dependent Divergence/Atomics & Launch Geometry Suite', () => {
+  it('detects DWARF dual-loop compiler versioning ("fake vectorization") with trip-count threshold & Hint [runtime-fallback]', () => {
+    const dualLoopAsm = [
+      '.file 1 "ver.cpp"',
+      'scale_ver:',
+      '  .loc 1 2 1',
+      '  cmpl $32, %edx',
+      '  jb .LBB0_4',
+      '  cmpq %rsi, %rdi',
+      '  jae .LBB0_4',
+      '.LBB0_2:',
+      '  .loc 1 4 5',
+      '  vmovups (%rsi,%rax,4), %ymm0',
+      '  vmulps %ymm1, %ymm0, %ymm0',
+      '  vmovups %ymm0, (%rdi,%rax,4)',
+      '  addq $8, %rax',
+      '  cmpq %rcx, %rax',
+      '  jne .LBB0_2',
+      '  ret',
+      '.LBB0_4:',
+      '  .loc 1 4 5',
+      '  vmovss (%rsi,%rax,4), %xmm0',
+      '  vmulss %xmm1, %xmm0, %xmm0',
+      '  vmovss %xmm0, (%rdi,%rax,4)',
+      '  incq %rax',
+      '  cmpq %rdx, %rax',
+      '  jne .LBB0_4',
+      '  ret'
+    ].join('\n');
+
+    const parsed = parseDwarfAsm(dualLoopAsm, 'ver.cpp');
+    const post = matchClangLoopPost(
+      {
+        source: { loopLines: [3, 5], innerLoopLine: 4 },
+        preCompile: { elemBytes: 4, strideElems: 1, layoutOrder: 'linear', shape: 'map', restrict: false }
+      },
+      {
+        compiler: 'clang++ -O2 (precise)',
+        vecByLine: new Map([[4, { code: 'VEC', reason: null, lanes: 8, interleave: 1 }]]),
+        parsedAsm: parsed
+      }
+    );
+
+    assert.equal(post.lanes, 8);
+    assert.ok(post.versionedLoop, 'Expected versionedLoop metadata for dual vector+scalar blocks');
+    assert.equal(post.versionedLoop.dualLoop, true);
+    assert.equal(post.versionedLoop.minVectorTripCount, 32);
+    assert.equal(post.versionedLoop.aliasGuarded, true);
+
+    const fixes = computeFixHints({
+      pre: { elemBytes: 4, strideElems: 1, layoutOrder: 'linear', restrict: false },
+      post,
+      targetKind: 'cpu'
+    });
+    const fb = fixes.find(f => f.id === 'cpu-versioned-scalar-fallback');
+    assert.ok(fb, 'Expected cpu-versioned-scalar-fallback hint');
+    assert.equal(fb.safety, 'GUARD_ALIAS');
+    assert.equal(fb.labelPrefix, 'Hint [runtime-fallback]');
+    assert.match(fb.short, /trip count < 32.*missing __restrict/);
+  });
+
+  it('recomputes dynamic extern __shared__ occupancy in <1ms across 0KB/32KB/96KB on sm_86 with >48KB opt-in warning', () => {
+    const o0 = computeCudaOccupancy({ arch: 'sm_86', registers: 32, staticSmemBytes: 0, dynamicSmemBytes: 0 });
+    const o32 = computeCudaOccupancy({ arch: 'sm_86', registers: 32, staticSmemBytes: 0, dynamicSmemBytes: 32768 });
+    const o96 = computeCudaOccupancy({ arch: 'sm_86', registers: 32, staticSmemBytes: 0, dynamicSmemBytes: 98304 });
+    assert.equal(o0.occupancyPct, 100);
+    assert.equal(o0.requiresOptInSmem, false);
+    assert.equal(o32.occupancyPct, 50, '32KB on sm_86 (100KB max, 256t=8w/blk) fits 3 blocks = 24/48w = 50%');
+    assert.equal(o32.requiresOptInSmem, false);
+    assert.equal(o96.occupancyPct, 17, '96KB on sm_86 fits 1 block = 8/48w = 17%');
+    assert.equal(o96.requiresOptInSmem, true);
+
+    // Viz helper parity + Hover SVG rendering
+    const v96 = computeDynamicSmemOccupancy({ arch: 'sm_86', registers: 32, staticSmemBytes: 0, dynamicSmemBytes: 98304 });
+    assert.equal(v96.occupancyPct, 17);
+    assert.equal(v96.requiresOptInSmem, true);
+
+    const svg96 = renderHoverSvg({
+      pre: { shape: 'dynamic-shared', hasDynamicSmem: true, elemBytes: 4, strideElems: 1 },
+      post: { arch: 'sm_86', registers: 32, smemBytes: 0, activeLanes: 32, sectorUtil: 1, hasDynamicSmem: true, bottleneck: { primary: 'mem-bw', arithIntensity: 0.5 } },
+      targetKind: 'gpu',
+      assumedDynamicSmemBytes: 98304
+    });
+    assert.match(svg96, /dyn smem 96KB · occ 17% \(&gt;48KB opt-in!\)/);
+    assert.match(svg96, /17% \(96KB\)/);
+  });
+
+  it('distinguishes tail bounds guards from data-dependent branches and flags global atomics with Hint [atomic-contention]', () => {
+    const cuSrc = [
+      '__global__ void clean_tail_guard(const float* in, float* out, int n) {',
+      '  int tid = blockIdx.x * blockDim.x + threadIdx.x;',
+      '  if (tid >= n) return;',
+      '  out[tid] = in[tid] * 2.0f;',
+      '}',
+      '__global__ void hist_atomic_branch(const float* mask, const int* bins, float* hist, int n) {',
+      '  int tid = blockIdx.x * blockDim.x + threadIdx.x;',
+      '  if (tid >= n) return;',
+      '  if (mask[tid] > 0.0f) {',
+      '    int b = bins[tid];',
+      '    atomicAdd(&hist[b], 1.0f);',
+      '  }',
+      '}'
+    ].join('\n');
+    const pre = analyzePre(cuSrc, { fileName: 'branch_atomic.cu' });
+    assert.equal(pre.loops.length, 2);
+
+    const kClean = pre.loops.find(l => l.fnName === 'clean_tail_guard');
+    assert.equal(kClean.preCompile.hasDataDependentBranch, false, 'Boundary guard `if (tid >= n) return;` must NOT false-positive');
+    assert.equal(kClean.preCompile.hasGlobalAtomics, false);
+
+    const kHist = pre.loops.find(l => l.fnName === 'hist_atomic_branch');
+    assert.equal(kHist.preCompile.hasDataDependentBranch, true);
+    assert.equal(kHist.preCompile.hasGlobalAtomics, true);
+
+    const ptx = [
+      '.file 1 "branch_atomic.cu"',
+      '.visible .entry hist_atomic_branch(.param .u64 p0) {',
+      '  .loc 1 9 1',
+      '  @%p1 bra L_skip;',
+      '  .loc 1 11 1',
+      '  atom.global.add.f32 %f1, [%rd1], %f2;',
+      'L_skip:',
+      '  ret;',
+      '}'
+    ].join('\n');
+    const ptxBlocks = parsePtxEntries(ptx, 'branch_atomic.cu');
+    const ptxasMap = new Map([['hist_atomic_branch', { registers: 24, spillStores: 0, spillLoads: 0, smemBytes: 0 }]]);
+    const post = matchCudaKernelPost(kHist, { ptxBlocks, ptxasMap, arch: 'sm_86', compiler: 'nvcc sm_86' });
+    assert.equal(post.globalAtomics, 1);
+
+    const fixes = computeFixHints({ pre: kHist.preCompile, post, targetKind: 'gpu' });
+    const atomFix = fixes.find(f => f.id === 'gpu-atomic-contention');
+    assert.ok(atomFix, 'Expected gpu-atomic-contention hint');
+    assert.equal(atomFix.labelPrefix, 'Hint [atomic-contention]');
+    assert.match(atomFix.short, /__shfl_down_sync/);
+  });
+
+  it('extracts Kineto tiny-grid & 96KB dynamic smem launch geometry and NCU runtime warp divergence (15.5/32w)', () => {
+    const kinetoLaunch = {
+      traceEvents: [
+        { ph: 'X', cat: 'python_function', name: '/app/decode.py(91): decode_step', ts: 100, dur: 1200, tid: 1 },
+        { ph: 'X', cat: 'cuda_runtime', name: 'cudaLaunchKernel', ts: 150, dur: 15, tid: 1, args: { correlation: 404 } },
+        {
+          ph: 'X',
+          cat: 'kernel',
+          name: 'flash_decode_kv_kernel',
+          ts: 170,
+          dur: 900,
+          tid: 7,
+          args: { correlation: 404, grid: [8, 1, 1], block: [128, 1, 1], 'shared memory': 98304 }
+        }
+      ]
+    };
+    const kOv = importProfilerReport(kinetoLaunch, { filePath: 'decode_trace.json' });
+    assert.equal(kOv.source, 'kineto');
+    assert.equal(kOv.entries.length, 1);
+    const ke = kOv.entries[0];
+    assert.equal(ke.gridBlocks, 8);
+    assert.equal(ke.blockThreads, 128);
+    assert.equal(ke.sharedMemBytes, 98304);
+    assert.equal(ke.tinyGrid, true);
+    assert.equal(ke.dynSmemCliff, true);
+    assert.match(ke.tag, /⚠ tiny-grid 8 blks/);
+    assert.match(ke.tag, /⚠ smem 96KB/);
+
+    const ncuDivCsv = [
+      '"ID","Kernel Name","Metric Name","Metric Unit","Metric Value"',
+      '"0","branchy_kernel(float*, int)","gpu__time_duration.sum","us","310"',
+      '"0","branchy_kernel(float*, int)","smsp__thread_inst_executed_per_inst_executed.ratio","thread","15.5"',
+      '"0","branchy_kernel(float*, int)","launch__shared_mem_per_block_dynamic","Kbyte","64"'
+    ].join('\n');
+    const nOv = importProfilerReport(ncuDivCsv, { filePath: 'ncu_div.csv', defaultFile: 'branchy.cu' });
+    assert.equal(nOv.source, 'ncu');
+    assert.equal(nOv.entries.length, 1);
+    assert.equal(nOv.entries[0].runtimeDiverged, true);
+    assert.equal(nOv.entries[0].measuredActiveLanes, 15.5);
+    assert.equal(nOv.entries[0].dynamicSmemBytes, 65536);
+    assert.match(nOv.entries[0].tag, /diverged 15\.5\/32w/);
+    assert.match(nOv.entries[0].tag, /⚠ smem 64KB/);
   });
 });

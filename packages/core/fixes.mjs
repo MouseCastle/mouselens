@@ -100,6 +100,17 @@ export function computeFixHints({ pre, post, targetKind = 'cpu' } = {}) {
       }));
     }
 
+    if (post?.globalAtomics > 0 || pre?.hasGlobalAtomics) {
+      hints.push(makeHint('GUARD_CONTRACT', {
+        labelPrefix: 'Hint [atomic-contention]',
+        id: 'gpu-atomic-contention',
+        severity: 'info',
+        title: 'Global atomic contention risk (consider warp/shared aggregation)',
+        short: 'Global atomic operation — if runtime indices collide (e.g. pad/bucket 0), L2 atomics serialize; consider warp-level __shfl_down_sync / shared-memory aggregation',
+        editKind: null
+      }));
+    }
+
     if (primary === 'runtime-stride' || pre?.runtimeStrideKind === 'parametric-stride' || post?.ptxParametricStride) {
       const sym = pre?.strideSymbol || 'stride';
       hints.push(makeHint('GUARD_CONTRACT', {
@@ -150,7 +161,18 @@ export function computeFixHints({ pre, post, targetKind = 'cpu' } = {}) {
   }
 
   const guards = post?.guardBranches ?? 0;
-  if (guards >= 2 && pre?.restrict === false) {
+  if (post?.lanes > 1 && post?.versionedLoop?.dualLoop) {
+    const minTrip = post.versionedLoop.minVectorTripCount || post.lanes;
+    const aliasPart = pre?.restrict === false ? ' or pointers overlap (missing __restrict)' : '';
+    hints.push(makeHint('GUARD_ALIAS', {
+      labelPrefix: 'Hint [runtime-fallback]',
+      id: 'cpu-versioned-scalar-fallback',
+      severity: 'info',
+      title: `Dual-loop scalar fallback emitted (N < ${minTrip}${pre?.restrict === false ? ' or aliasing' : ''})`,
+      short: `Compiler emitted a scalar fallback clone — if runtime trip count < ${minTrip}${aliasPart}, execution silently falls back to 1× scalar.`,
+      editKind: null
+    }));
+  } else if (guards >= 2 && pre?.restrict === false) {
     hints.push(makeHint('GUARD_ALIAS', {
       id: 'cpu-restrict',
       severity: 'info',

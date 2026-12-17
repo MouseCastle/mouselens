@@ -1091,6 +1091,43 @@ function extractCudaPhases(snippetClean, startLine, ctx) {
   return phases;
 }
 
+function detectDataDependentBranchInCuda(snippetClean, cudaAliases) {
+  const indexVars = new Set([
+    ...(cudaAliases?.laneVars || []),
+    ...(cudaAliases?.uniformVars || []),
+    'threadIdx.x', 'threadIdx.y', 'threadIdx.z', 'blockIdx.x', 'blockIdx.y', 'blockIdx.z',
+    'blockDim.x', 'blockDim.y', 'blockDim.z', 'gridDim.x', 'gridDim.y', 'gridDim.z',
+    'tid', 'idx', 'id', 'tx', 'ty', 'tz', 'bx', 'by', 'bz', 'gx', 'gy', 'row', 'col', 'i', 'j', 'k'
+  ]);
+
+  // Check `if (...)` statements in kernel body
+  const ifRe = /\bif\s*\(/g;
+  let m;
+  while ((m = ifRe.exec(snippetClean)) !== null) {
+    const open = snippetClean.indexOf('(', m.index);
+    const close = findMatchingParen(snippetClean, open);
+    const cond = snippetClean.slice(open + 1, close).trim();
+    if (!cond) continue;
+    // Skip explicit lane-ID divergence (`threadIdx.x & 1`, `threadIdx.x % 2`)
+    if (/threadIdx\.[xyz]\s*(?:&\s*\d+|%\s*\d+)/.test(cond)) continue;
+    // Array subscript or pointer dereference inside branch condition -> definite data-dependent branch!
+    if (/\[[^\]]+\]/.test(cond) || /\*[A-Za-z_]\w*/.test(cond)) return true;
+    // Pure thread/grid index bounds guard (`tid >= n`, `idx < n`, `gx < N && gy < M`, `row < M || col < N`)
+    const clauses = cond.split(/&&|\|\|/).map(c => c.trim()).filter(Boolean);
+    const allBoundsGuard = clauses.length > 0 && clauses.every(cl => {
+      const bm = cl.match(/^!?\s*([A-Za-z_][\w.]*)\s*(?:<|<=|>|>=|==|!=)\s*([A-Za-z0-9_.*+\-\s()]+)$/);
+      return Boolean(bm && indexVars.has(bm[1]));
+    });
+    if (allBoundsGuard) continue;
+    // Non-index scalar condition (e.g. `if (val > 0.0f)`, `if (flag)`)
+    if (/[A-Za-z_]\w*/.test(cond)) return true;
+  }
+
+  // Ternary operator `cond ? a : b` inside kernel body
+  if (/\?[^:?\n]+:/.test(snippetClean)) return true;
+  return false;
+}
+
 function hasSuspectFp64InCuda(snippetClean, params, elemBytes) {
   if (elemBytes >= 8 || /\bdouble\b/.test(params || '')) return false;
   // Strip preprocessor lines and string literals
@@ -1129,7 +1166,11 @@ export function parseCudaPreCompile(srcText, fileName = 'kernels.cu') {
     // Mechanical CUDA PRE facts
     const mulM = snippetClean.match(/\[\s*[A-Za-z_]\w*\s*\*\s*(\d+)\s*\]/);
     const literalStrideElems = mulM ? Math.max(1, parseInt(mulM[1], 10)) : 1;
-    const hasWarpDivergence = /\bif\s*\([^)]*threadIdx\.[xyz]\s*(?:&\s*1|%\s*2)/.test(snippetClean);
+    const laneLtM = snippetClean.match(/\bif\s*\([^)]*threadIdx\.x\s*<\s*(\d+)/);
+    const hasExplicitLaneDiverge = /\bif\s*\([^)]*threadIdx\.[xyz]\s*(?:&\s*1|%\s*\d+)/.test(snippetClean)
+      || Boolean(laneLtM && (parseInt(laneLtM[1], 10) % 32) !== 0);
+    const hasWarpDivergence = hasExplicitLaneDiverge;
+    const hasGlobalAtomics = /\batomic(?:Add|Sub|Exch|Min|Max|Inc|Dec|CAS|And|Or|Xor)\s*\(/.test(snippetClean);
 
     // Production shared memory: extern __shared__, literal 2D [R][C], or symbolic/padded 2D [BM][BN + PAD]
     const isDynamicShared = /\bextern\s+__shared__\b/.test(snippetClean);
@@ -1140,6 +1181,7 @@ export function parseCudaPreCompile(srcText, fileName = 'kernels.cu') {
     if (shDeclAny) sharedExclude.add(shDeclAny[1]);
 
     const cudaAliases = collectCudaThreadAliases(snippetClean);
+    const hasDataDependentBranch = detectDataDependentBranchInCuda(snippetClean, cudaAliases);
     const affine = classifyMemoryAccessGeometry(snippetClean, {
       targetKind: 'gpu',
       cudaAliases,
@@ -1244,6 +1286,9 @@ export function parseCudaPreCompile(srcText, fileName = 'kernels.cu') {
         output: 'out',
         ops,
         hasBranch: hasWarpDivergence,
+        hasDataDependentBranch,
+        hasGlobalAtomics,
+        hasDynamicSmem: isDynamicShared,
         elemBytes,
         strideElems: effectiveStride,
         strideBytes: effectiveStride * elemBytes,
