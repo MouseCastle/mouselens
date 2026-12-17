@@ -225,10 +225,19 @@ export function analyzeLoopDwarfAsm(parsedAsm, [lStart, lEnd], elemBytes = 4, { 
   let scalarFlops = 0;
   let memOps = 0;
   let depChain = 0;
+  let detectedIdiom = null;
 
   for (const insn of loopInsns) {
     const txt = insn.text;
     const op = txt.split(/\s+/)[0].toLowerCase();
+
+    if (!detectedIdiom) {
+      if (/(?:^|\s)(?:call[ql]?|jmp|bl|b)\s+.*?\b(?:_?memcpy|__memcpy_chk|_?memmove|__memmove_chk)\b|\brep\s+movs[bwdq]\b/i.test(txt)) {
+        detectedIdiom = 'memcpy';
+      } else if (/(?:^|\s)(?:call[ql]?|jmp|bl|b)\s+.*?\b(?:_?memset|__memset_chk|_?bzero)\b|\brep\s+stos[bwdq]\b/i.test(txt)) {
+        detectedIdiom = 'memset';
+      }
+    }
 
     if (/\b%?zmm\d+\b/i.test(txt)) hasZmm = true;
     else if (/\b%?ymm\d+\b/i.test(txt)) hasYmm = true;
@@ -280,6 +289,7 @@ export function analyzeLoopDwarfAsm(parsedAsm, [lStart, lEnd], elemBytes = 4, { 
 
   const regBits = hasZmm ? 512 : (hasYmm ? 256 : ((hasPackedXmm || hasNeonVec) ? 128 : (elemBytes * 8)));
   const observedLanes = Math.max(1, Math.round(regBits / (elemBytes * 8)));
+  const libcCopyIdiom = (observedLanes === 1 && !hasZmm && !hasYmm && !hasPackedXmm && !hasNeonVec) ? detectedIdiom : null;
   const totalFlops = vecFlops + scalarFlops;
   const memBytes = Math.max(elemBytes, memOps * (observedLanes * elemBytes));
   const arithIntensity = Number((totalFlops / Math.max(1, memBytes)).toFixed(3));
@@ -316,6 +326,7 @@ export function analyzeLoopDwarfAsm(parsedAsm, [lStart, lEnd], elemBytes = 4, { 
     depChain,
     arithIntensity,
     versionedLoop,
+    libcCopyIdiom,
     hotLoopAsm: asmLines.map(x => x.text),
     asmLines
   };

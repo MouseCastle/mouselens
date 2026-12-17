@@ -2,7 +2,7 @@
   "name": "mouselens-vscode",
   "displayName": "mouselens",
   "description": "Code-to-hardware visual execution inspector: mechanical PRE (AST) vs POST (MSVC AVX2 / CUDA nvcc) hover SVG & 3-axis baseline micro-scope.",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "publisher": "mousecastle",
   "license": "MIT",
   "icon": "media/icon.png",

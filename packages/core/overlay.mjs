@@ -45,6 +45,7 @@ export function loadOverlay(overlayPath) {
           measuredSectorsPerReq: Number.isFinite(Number(e.measuredSectorsPerReq)) ? Number(e.measuredSectorsPerReq) : null,
           runtimeCacheMiss: Boolean(e.runtimeCacheMiss),
           nonContiguousView: Boolean(e.nonContiguousView),
+          retentionCopy: Boolean(e.retentionCopy),
           runtimeDiverged: Boolean(e.runtimeDiverged),
           measuredActiveLanes: Number.isFinite(Number(e.measuredActiveLanes)) ? Number(e.measuredActiveLanes) : null,
           dynamicSmemBytes: Number.isFinite(Number(e.dynamicSmemBytes ?? e.sharedMemBytes)) ? Math.max(0, Math.round(Number(e.dynamicSmemBytes ?? e.sharedMemBytes))) : 0,

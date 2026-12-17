@@ -204,11 +204,13 @@ export function matchClangLoopPost(loopEntry, buildResult) {
     restrict: loopEntry.preCompile?.restrict !== false
   });
 
-  const lanes = vec ? vec.lanes : (loopAsm ? loopAsm.observedLanes : 1);
+  const isLibcCopyIdiom = Boolean(loopAsm?.libcCopyIdiom);
+  const lanes = isLibcCopyIdiom ? 1 : (vec ? vec.lanes : (loopAsm ? loopAsm.observedLanes : 1));
   const unroll = vec ? vec.interleave : 1;
   const regBits = loopAsm ? Math.max(loopAsm.regBits, lanes * elemBytes * 8) : Math.max(32, lanes * elemBytes * 8);
-  const vecCode = vec ? vec.code : 'NONE';
-  const vecReason = vec ? vec.reason : null;
+  const vecCode = isLibcCopyIdiom ? `IDIOMS:${loopAsm.libcCopyIdiom}` : (vec ? vec.code : 'NONE');
+  const vecReason = isLibcCopyIdiom ? null : (vec ? vec.reason : null);
+  const effCacheUtil = isLibcCopyIdiom ? 1.0 : cacheUtil;
 
   const stackSpills = loopAsm ? loopAsm.stackSpills : 0;
   const gatherScatterOps = loopAsm ? loopAsm.gatherScatterOps : 0;
@@ -217,8 +219,9 @@ export function matchClangLoopPost(loopEntry, buildResult) {
   const arithIntensity = loopAsm ? loopAsm.arithIntensity : 0;
 
   let primary = 'mem-bw';
-  if (gatherScatterOps >= 2 || (loopEntry.preCompile.layoutOrder === 'aos' && lanes > 1)) primary = 'gather-scatter';
-  else if (cacheUtil < 0.5) primary = 'cache-waste';
+  if (isLibcCopyIdiom) primary = 'mem-bw';
+  else if (gatherScatterOps >= 2 || (loopEntry.preCompile.layoutOrder === 'aos' && lanes > 1)) primary = 'gather-scatter';
+  else if (effCacheUtil < 0.5) primary = 'cache-waste';
   else if (vecCode === 'NOVEC' && lanes === 1) primary = 'scalar-fallback';
   else if (depChain >= 2 && lanes === 1) primary = 'latency-chain';
   else if (stackSpills > 0) primary = 'reg-spill';
@@ -229,15 +232,16 @@ export function matchClangLoopPost(loopEntry, buildResult) {
     compiler: buildResult.compiler,
     vecCode,
     vecReason,
+    isLibcCopyIdiom,
     regBits,
     lanes,
     unroll,
     elemsPerIter: lanes * unroll,
-    stepBytes,
-    strideElems,
-    cacheUtil,
+    stepBytes: isLibcCopyIdiom ? elemBytes : stepBytes,
+    strideElems: isLibcCopyIdiom ? 1 : strideElems,
+    cacheUtil: effCacheUtil,
     guardBranches,
-    versionedLoop: loopAsm?.versionedLoop || null,
+    versionedLoop: isLibcCopyIdiom ? null : (loopAsm?.versionedLoop || null),
     hasFma: Boolean(loopAsm?.hasFma),
     hasBranchlessMask: Boolean(loopAsm?.hasBranchlessMask),
     hasHorizontalMerge: loopEntry.preCompile.shape === 'reduce' && lanes > 1,
@@ -248,7 +252,7 @@ export function matchClangLoopPost(loopEntry, buildResult) {
     bottleneck: {
       primary,
       arithIntensity,
-      memUtil: cacheUtil,
+      memUtil: effCacheUtil,
       gatherScatterOps,
       depChain,
       stackSpills,

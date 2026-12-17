@@ -2487,3 +2487,177 @@ describe('mouselens v0.7.0 · Loop Versioning, Dynamic-SMEM What-If, Data-Depend
     assert.equal(wideOv.entries[0].measuredActiveLanes, 14);
   });
 });
+
+describe('mouselens v0.8.0 · Compute-Loop Prioritization, Calm Retention-Copy, memcpy Idioms & Guarded Sinks Suite', () => {
+  it('recognizes compiler memcpy/memset idioms (IDIOMS:memcpy / IDIOMS:memset) with zero NOVEC false alarm', () => {
+    const memcpyAsm = [
+      '.file 1 "copy.cpp"',
+      'copy_buf:',
+      '  .loc 1 2 5',
+      '  leaq (,%rdx,4), %rdx',
+      '  callq memcpy@PLT',
+      '  ret'
+    ].join('\n');
+    const parsed = parseDwarfAsm(memcpyAsm, 'copy.cpp');
+    const post = matchClangLoopPost(
+      {
+        source: { loopLines: [2, 3], innerLoopLine: 2 },
+        preCompile: { elemBytes: 4, strideElems: 1, layoutOrder: 'linear', shape: 'map', loopRole: 'data-copy', isPureCopy: true }
+      },
+      {
+        compiler: 'clang++ -O2 (precise)',
+        vecByLine: new Map([[2, { code: 'NOVEC', reason: 'loop not vectorized', lanes: 1, interleave: 1 }]]),
+        parsedAsm: parsed
+      }
+    );
+    assert.equal(post.vecCode, 'IDIOMS:memcpy');
+    assert.equal(post.isLibcCopyIdiom, true);
+    assert.equal(post.cacheUtil, 1.0);
+    assert.equal(post.bottleneck.primary, 'mem-bw');
+    assert.deepEqual(computeFixHints({ pre: { loopRole: 'data-copy', strideElems: 1 }, post, targetKind: 'cpu' }), []);
+
+    // ARM64 `bl memset` idiom
+    const memsetArmAsm = [
+      '.file 1 "zero.cpp"',
+      'zero_buf:',
+      '  .loc 1 2 5',
+      '  mov w1, #0',
+      '  bl memset',
+      '  ret'
+    ].join('\n');
+    const parsedArm = parseDwarfAsm(memsetArmAsm, 'zero.cpp');
+    const postArm = matchGccLoopPost(
+      {
+        source: { loopLines: [2, 3], innerLoopLine: 2 },
+        preCompile: { elemBytes: 4, strideElems: 1, layoutOrder: 'linear', shape: 'map', loopRole: 'data-copy', isPureCopy: true }
+      },
+      { compiler: 'g++ -O3 (precise)', vecByLine: new Map(), parsedAsm: parsedArm }
+    );
+    assert.equal(postArm.vecCode, 'IDIOMS:memset');
+    assert.equal(postArm.isLibcCopyIdiom, true);
+    assert.equal(postArm.bottleneck.primary, 'mem-bw');
+  });
+
+  it('classifies 2D pitched frame-archive copy as loopRole=data-copy (0 FLOPs) with zero layout-breaking fix warnings', () => {
+    const archiveCpp = [
+      'void archive_frame(float* __restrict archive, const float* __restrict frame, int slot, int H, int W, int pitch) {',
+      '  for (int r = 0; r < H; ++r) {',
+      '    for (int c = 0; c < W; ++c) {',
+      '      archive[slot * H * W + r * W + c] = frame[r * pitch + c];',
+      '    }',
+      '  }',
+      '}',
+      'void roi_extract_strided(float* __restrict dst, const float* __restrict src, int n) {',
+      '  for (int i = 0; i < n; ++i) {',
+      '    dst[i] = src[i * 4];',
+      '  }',
+      '}',
+      'void compute_gain(float* __restrict dst, const float* __restrict src, float g, int n) {',
+      '  for (int i = 0; i < n; ++i) {',
+      '    dst[i] = src[i] * g + 0.5f;',
+      '  }',
+      '}'
+    ].join('\n');
+    const pre = analyzePre(archiveCpp, { fileName: 'archive.cpp' });
+    assert.equal(pre.loops.length, 3);
+
+    const lArch = pre.loops.find(l => l.fnName === 'archive_frame');
+    assert.equal(lArch.preCompile.loopRole, 'data-copy');
+    assert.equal(lArch.preCompile.isPureCopy, true);
+    assert.equal(lArch.preCompile.flopsPerIter, 0);
+    assert.deepEqual(
+      computeFixHints({ pre: lArch.preCompile, post: { lanes: 1, strideElems: 8, cacheUtil: 0.125, bottleneck: { primary: 'cache-waste' } }, targetKind: 'cpu' }),
+      [],
+      'Pure data-copy frame archive must emit zero layout-breaking fix warnings without >=15% hot overlay'
+    );
+
+    const lRoi = pre.loops.find(l => l.fnName === 'roi_extract_strided');
+    assert.equal(lRoi.preCompile.loopRole, 'data-copy');
+    assert.deepEqual(
+      computeFixHints({ pre: lRoi.preCompile, post: { lanes: 1, strideElems: 4, cacheUtil: 0.25, bottleneck: { primary: 'cache-waste' } }, targetKind: 'cpu' }),
+      []
+    );
+    // When runtime overlay proves >=15% critical wall time, copy warnings surface
+    const hotCopyFixes = computeFixHints({
+      pre: lRoi.preCompile,
+      post: { lanes: 1, strideElems: 4, cacheUtil: 0.25, bottleneck: { primary: 'cache-waste' } },
+      targetKind: 'cpu',
+      overlay: { pctTime: 22.0, critical: true }
+    });
+    assert.ok(hotCopyFixes.length > 0, 'Data-copy proven >=15% hot via overlay should surface tradeoff hint');
+
+    const lComp = pre.loops.find(l => l.fnName === 'compute_gain');
+    assert.equal(lComp.preCompile.loopRole, 'compute');
+    assert.equal(lComp.preCompile.isPureCopy, false);
+  });
+
+  it('classifies #ifndef NDEBUG and periodic dump guards as observability-guarded and prioritizes compute loops in smart density mode', () => {
+    const chunks = [];
+    chunks.push([
+      'void debug_dump(const float* buf, int n, int id, bool dump) {',
+      '#ifndef NDEBUG',
+      '  for (int i = 0; i < n; ++i) printf("%f\\n", buf[i]);',
+      '#endif',
+      '  if (dump && id % 60 == 0) {',
+      '    for (int i = 0; i < n; ++i) fwrite(&buf[i], 4, 1, stdout);',
+      '  }',
+      '}'
+    ].join('\n'));
+    // Add 10 pure data-copy loops and 10 compute loops (total 22 > maxBadges 14)
+    for (let k = 0; k < 10; k++) {
+      chunks.push([
+        `void stage_copy_${k}(float* __restrict dst, const float* __restrict src, int n) {`,
+        `  for (int i = 0; i < n; ++i) dst[i] = src[i * 4];`,
+        `}`
+      ].join('\n'));
+    }
+    for (let k = 0; k < 10; k++) {
+      chunks.push([
+        `void hot_compute_${k}(float* __restrict dst, const float* __restrict a, const float* __restrict b, int n) {`,
+        `  for (int i = 0; i < n; ++i) dst[i] = a[i] * b[i] + 1.0f;`,
+        `}`
+      ].join('\n'));
+    }
+
+    const pre = analyzePre(chunks.join('\n'), { fileName: 'mixed_roles.cpp' });
+    const dbgLoops = pre.loops.filter(l => l.fnName === 'debug_dump');
+    assert.equal(dbgLoops.length, 2);
+    assert.ok(dbgLoops.every(l => l.preCompile.loopRole === 'observability-guarded'));
+    assert.deepEqual(computeFixHints({ pre: dbgLoops[0].preCompile, post: { lanes: 1, bottleneck: { primary: 'scalar-fallback' } }, targetKind: 'cpu' }), []);
+
+    // Smart density mode with cursor outside debug_dump must exclude observability-guarded and keep ALL 10 compute loops
+    const smart = filterLoopsForDisplay(pre.loops, { mode: 'smart', maxBadges: 14, cursorLine: 1 });
+    assert.equal(smart.visibleLoops.some(l => l.preCompile.loopRole === 'observability-guarded'), false);
+    const visibleCompute = smart.visibleLoops.filter(l => l.preCompile.loopRole === 'compute');
+    assert.equal(visibleCompute.length, 10, 'All 10 compute loops must win smart badge slots over data-copy & observability sinks');
+  });
+
+  it('distinguishes Kineto standalone <15% aten::clone retention copy from compute aten::linear non-contiguous copy', () => {
+    const kinetoMixed = {
+      traceEvents: [
+        // Frame 1: standalone snapshot clone (<15% of trace -> calm [retention copy], NOT critical, NOT non-contiguous alarm)
+        { ph: 'X', cat: 'python_function', name: '/app/pipe.py(40): save_snapshot', ts: 100, dur: 80, tid: 1 },
+        { ph: 'X', cat: 'cpu_op', name: 'aten::clone', ts: 110, dur: 50, tid: 1, args: {} },
+        // Frame 2: compute aten::linear with non-contiguous Input Strides + aten::contiguous -> flagged critical warning
+        { ph: 'X', cat: 'python_function', name: '/app/pipe.py(85): proj_layer', ts: 200, dur: 920, tid: 1 },
+        { ph: 'X', cat: 'cpu_op', name: 'aten::linear', ts: 220, dur: 500, tid: 1, args: { 'Input Strides': [[1, 256], [256, 1]] } },
+        { ph: 'X', cat: 'cpu_op', name: 'aten::contiguous', ts: 740, dur: 200, tid: 1, args: {} }
+      ]
+    };
+    const ov = importProfilerReport(kinetoMixed, { filePath: 'kineto_ret.json' });
+    assert.equal(ov.source, 'kineto');
+    const snap = ov.entries.find(e => e.line === 40);
+    const proj = ov.entries.find(e => e.line === 85);
+
+    assert.ok(snap, 'Expected standalone clone retention entry on line 40');
+    assert.equal(snap.retentionCopy, true);
+    assert.equal(snap.critical, false, 'Standalone <15% aten::clone must NOT be marked critical');
+    assert.match(snap.tag, /\[retention copy\]/);
+    assert.doesNotMatch(snap.tag, /non-contiguous view/);
+
+    assert.ok(proj, 'Expected compute linear entry on line 85');
+    assert.equal(proj.nonContiguousView, true);
+    assert.equal(proj.critical, true);
+    assert.match(proj.tag, /⚠ non-contiguous view -> \.contiguous\(\) copy/);
+  });
+});

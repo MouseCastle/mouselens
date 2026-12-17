@@ -164,6 +164,7 @@ function parseProcLoopsByLine(procText) {
   const totalProcGuardBranches = preLoopLines.filter(l => /\b(?:ja|jae)\b/.test(l)).length;
 
   const asmLoops = [];
+  const idiomCalls = [];
   let curSrcLine = null;
 
   for (let i = 0; i < lines.length; i++) {
@@ -174,7 +175,16 @@ function parseProcLoopsByLine(procText) {
       continue;
     }
 
-    const labelM = raw.trim().match(/^(\$LL\d+@[^\s:]+):$/);
+    const trimmed = raw.trim();
+    if (trimmed && !trimmed.startsWith(';')) {
+      if (/\b(?:call|jmp)\s+(?:QWORD PTR\s+)?(?:__imp_)?(?:memcpy|memmove|__memcpy_chk)\b|\brep\s+movs[bwdq]\b/i.test(trimmed)) {
+        idiomCalls.push({ idiom: 'memcpy', srcLine: curSrcLine, text: trimmed });
+      } else if (/\b(?:call|jmp)\s+(?:QWORD PTR\s+)?(?:__imp_)?(?:memset|bzero)\b|\brep\s+stos[bwdq]\b/i.test(trimmed)) {
+        idiomCalls.push({ idiom: 'memset', srcLine: curSrcLine, text: trimmed });
+      }
+    }
+
+    const labelM = trimmed.match(/^(\$LL\d+@[^\s:]+):$/);
     if (!labelM) continue;
 
     const label = labelM[1];
@@ -317,7 +327,7 @@ function parseProcLoopsByLine(procText) {
     i = j - 1;
   }
 
-  return { asmLoops, totalProcGuardBranches };
+  return { asmLoops, idiomCalls, totalProcGuardBranches };
 }
 
 /**
@@ -467,6 +477,44 @@ export function matchLoopPost(loopEntry, buildResult) {
   const elemBytes = loopEntry.preCompile.elemBytes || 4;
 
   if (!best) {
+    const idiomHit = (proc?.idiomCalls || []).find(ic =>
+      (ic.srcLine !== null && ic.srcLine >= lStart && ic.srcLine <= lEnd) ||
+      (proc && proc.asmLoops.length === 0 && loopEntry.preCompile.isPureCopy)
+    );
+    if (idiomHit) {
+      return {
+        status: 'observed',
+        compiler: buildResult.compiler,
+        vecCode: `IDIOMS:${idiomHit.idiom}`,
+        vecReason: null,
+        isLibcCopyIdiom: true,
+        regBits: elemBytes * 8,
+        lanes: 1,
+        unroll: 1,
+        elemsPerIter: 1,
+        stepBytes: elemBytes,
+        strideElems: 1,
+        cacheUtil: 1.0,
+        guardBranches: 0,
+        hasFma: false,
+        hasBranchlessMask: false,
+        hasHorizontalMerge: false,
+        hotLabel: `L${innerLine}`,
+        hotLoopAsm: [idiomHit.text],
+        asmLines: [{ srcLine: idiomHit.srcLine || innerLine, text: idiomHit.text }],
+        epilogueAsm: [],
+        bottleneck: {
+          primary: 'mem-bw',
+          arithIntensity: 0,
+          memUtil: 1.0,
+          gatherScatterOps: 0,
+          depChain: 0,
+          stackSpills: 0,
+          occupancyPct: null
+        }
+      };
+    }
+
     const cacheUtil = computeMemUtil(loopEntry.preCompile.strideElems, elemBytes, 64);
     return {
       status: 'unmatched',

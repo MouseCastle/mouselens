@@ -230,6 +230,246 @@ function lineAt(lineStarts, pos) {
   return lo + 1;
 }
 
+function extractDebugPreprocessorRanges(rawLines) {
+  const ranges = [];
+  const stack = [];
+  for (let i = 0; i < rawLines.length; i++) {
+    const ln = i + 1;
+    const t = rawLines[i].trim();
+    if (!t.startsWith('#')) continue;
+    const dir = t.slice(1).trimStart();
+    if (/^(?:ifdef|ifndef|if)\b/.test(dir)) {
+      const isDebug =
+        /^ifdef\s+(?:DEBUG|_DEBUG)\b/.test(dir) ||
+        /^ifndef\s+NDEBUG\b/.test(dir) ||
+        /^if\s+defined\s*\(\s*(?:DEBUG|_DEBUG)\s*\)/.test(dir) ||
+        /^if\s+!\s*defined\s*\(\s*NDEBUG\s*\)/.test(dir) ||
+        /^if\s+0\b/.test(dir);
+      const isNegDebug = /^ifdef\s+NDEBUG\b/.test(dir) || /^if\s+defined\s*\(\s*NDEBUG\s*\)/.test(dir);
+      stack.push({ startLine: ln, isDebug, isNegDebug });
+    } else if (/^else\b/.test(dir)) {
+      if (stack.length > 0) {
+        const top = stack[stack.length - 1];
+        if (top.isDebug) ranges.push([top.startLine, ln]);
+        top.isDebug = top.isNegDebug;
+        top.isNegDebug = false;
+        top.startLine = ln;
+      }
+    } else if (/^elif\b/.test(dir)) {
+      if (stack.length > 0) {
+        const top = stack[stack.length - 1];
+        if (top.isDebug) ranges.push([top.startLine, ln]);
+        top.isDebug = /^elif\s+defined\s*\(\s*(?:DEBUG|_DEBUG)\s*\)/.test(dir) || /^elif\s+!\s*defined\s*\(\s*NDEBUG\s*\)/.test(dir);
+        top.startLine = ln;
+      }
+    } else if (/^endif\b/.test(dir)) {
+      if (stack.length > 0) {
+        const top = stack.pop();
+        if (top.isDebug) ranges.push([top.startLine, ln]);
+      }
+    }
+  }
+  return ranges;
+}
+
+function isLineInRanges(ranges, line) {
+  for (const [s, e] of ranges) {
+    if (line >= s && line <= e) return true;
+  }
+  return false;
+}
+
+/**
+ * Replaces every balanced `[...]` subscript expression (including nested & 2D/3D index math)
+ * with `[]` in a single linear pass so subscript address arithmetic never counts as payload FLOPs.
+ */
+function stripBalancedBrackets(code) {
+  const len = code.length;
+  const parts = [];
+  let segStart = 0;
+  let i = 0;
+  let inStr = null;
+  while (i < len) {
+    const ch = code[i];
+    if (inStr) {
+      if (ch === '\\' && i + 1 < len) { i += 2; continue; }
+      if (ch === inStr) inStr = null;
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { inStr = ch; i++; continue; }
+    if (ch === '[') {
+      if (i > segStart) parts.push(code.slice(segStart, i));
+      let depth = 1;
+      let j = i + 1;
+      let str2 = null;
+      while (j < len && depth > 0) {
+        const c2 = code[j];
+        if (str2) {
+          if (c2 === '\\' && j + 1 < len) { j += 2; continue; }
+          if (c2 === str2) str2 = null;
+          j++;
+          continue;
+        }
+        if (c2 === '"' || c2 === "'") { str2 = c2; j++; continue; }
+        if (c2 === '[') depth++;
+        else if (c2 === ']') depth--;
+        j++;
+      }
+      parts.push('[]');
+      segStart = j;
+      i = j;
+      continue;
+    }
+    i++;
+  }
+  if (segStart < len) parts.push(code.slice(segStart));
+  return parts.join('');
+}
+
+const OBS_IO_RE = /\b(?:printf|fprintf|snprintf|puts|fwrite|spdlog::\w+|std::cout|std::cerr|LOG_[A-Z_]+)\b/;
+const OBS_GUARD_COND_RE = /(?:%\s*(?:\d+|[A-Za-z_]\w*)\s*==\s*0|&\s*(?:0x[0-9a-fA-F]+|\d+|[A-Za-z_]\w*)\s*\)?\s*==\s*0|\b(?:debug|dump|trace|log|logging|save_frame|record|verbose|unlikely|__builtin_expect|diag|snapshot|audit)\w*\b)/i;
+const PAYLOAD_MATH_FN_RE = /\b(?:fma|fmaf|sqrt|sqrtf|rsqrt|rsqrtf|exp|expf|__expf|log|logf|log2|log10|sin|sinf|cos|cosf|tan|tanh|tanhf|pow|powf|fabs|fabsf|abs|min|max|fmin|fmax|__fmaf|__half2float|__float2half|__bfloat162float|__float2bfloat16|__shfl_\w+|__dp4a)\s*\(/;
+
+/**
+ * Separates payload arithmetic/reductions/atomics from subscript & pointer-offset address math.
+ */
+function classifyLoopPayload(bodyCode, { hasAtomics = false, isCuda = false } = {}) {
+  const hasObservabilityIo = OBS_IO_RE.test(bodyCode);
+  if (hasAtomics) {
+    return { isPureCopy: false, flopsPerIter: 1, hasObservabilityIo };
+  }
+
+  // Strip loop headers (`for (...)`, `while (...)`), strings, and balanced `[...]` index expressions
+  let stripped = bodyCode
+    .replace(/"(?:\\.|[^"\\])*"/g, '""')
+    .replace(/\b(?:for|while)\s*\([^)]*\)/g, ' ');
+  stripped = stripBalancedBrackets(stripped);
+
+  // Split into statements and drop pure address/index helper declarations
+  const stmts = stripped.split(/[;{}]/).map(s => s.trim()).filter(Boolean);
+  let flops = 0;
+  let hasCopyOrMove = false;
+
+  for (const rawStmt of stmts) {
+    // Skip `if (...)` / `else` / `return` / `__shared__` / `__syncthreads`
+    if (/^(?:else|return|break|continue|__syncthreads|__syncwarp|__shared__|extern\s+__shared__)\b/.test(rawStmt)) continue;
+    // Skip CUDA thread index mapping lines (`int tx = threadIdx.x;`, `int tid = blockIdx.x * blockDim.x + threadIdx.x;`)
+    if (isCuda && /\b(?:threadIdx|blockIdx|blockDim|gridDim)\.[xyz]\b/.test(rawStmt) && !/\[\]/.test(rawStmt)) continue;
+    // Skip pointer-offset address setup lines (`const float* row = frame + r * pitch`)
+    if (/^(?:const\s+)?(?:[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*\s*)+\*\s*(?:__restrict__?|restrict)?\s*[A-Za-z_]\w*\s*=/.test(rawStmt)) continue;
+    // Skip pure integer index calculation declarations (`int idx = r * W + c`) when not touching arrays
+    if (/^(?:const\s+)?(?:unsigned\s+|signed\s+)?(?:int|size_t|ptrdiff_t|int32_t|int64_t|uint32_t|uint64_t|long)\s+[A-Za-z_]\w*\s*=/.test(rawStmt) && !/\[\]/.test(rawStmt)) continue;
+
+    // Strip C/C++ casts (`reinterpret_cast<const float4*>`, `static_cast<...>`, `(const float*)`)
+    let s = rawStmt
+      .replace(/\b(?:reinterpret_cast|static_cast|const_cast|dynamic_cast)\s*<[^>]+>/g, ' ')
+      .replace(/\(\s*(?:const\s+)?(?:unsigned\s+|signed\s+)?(?:float|double|int|char|short|long|void|half|__half|__nv_bfloat16|uint\d+_t|int\d+_t|size_t|float4|int4|uint4|half2)\s*\*?\s*\)/g, ' ');
+
+    // Remove leading `if (...)` condition prefix if inline (`if (idx < n) dst[] = src[]`)
+    if (/^if\s*\(/.test(s)) {
+      const open = s.indexOf('(');
+      const close = findMatchingParen(s, open);
+      const afterIf = s.slice(close + 1).trim();
+      if (!afterIf) continue;
+      s = afterIf;
+    }
+
+    if (/\b(?:memcpy|memmove|memset|std::copy|std::copy_n|std::fill|push_back|emplace_back)\s*\(/.test(s)) {
+      hasCopyOrMove = true;
+      // Check if argument inside push_back/emplace_back has arithmetic (skip pure copy if it does)
+      if (!PAYLOAD_MATH_FN_RE.test(s) && !/[+\-*\/%&|^]/.test(s.replace(/->|--|\+\+/g, ''))) {
+        continue;
+      }
+    }
+
+    if (PAYLOAD_MATH_FN_RE.test(s)) {
+      flops += 2;
+      continue;
+    }
+
+    // Compound arithmetic/bitwise assignment (`+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`)
+    if (/(?:\+=|-=|\*=|\/=|%=|&=|\|=|\^=|<<=|>>=)/.test(s)) {
+      flops += 1;
+      continue;
+    }
+
+    // Inspect RHS of assignment `lhs = rhs`
+    const eqIdx = s.indexOf('=');
+    if (eqIdx !== -1 && s[eqIdx + 1] !== '=' && s[eqIdx - 1] !== '!' && s[eqIdx - 1] !== '<' && s[eqIdx - 1] !== '>') {
+      const rhs = s.slice(eqIdx + 1).trim().replace(/->|--|\+\+/g, ' ');
+      // Binary payload operators on RHS (excluding unary minus on literal like `-1` and `?:` ternary check)
+      const hasBinOp = /[*\/%&|^]|(?:[A-Za-z0-9_)\]]\s*[+-]\s*[A-Za-z0-9_(])|\?[^:]+:/.test(rhs);
+      if (hasBinOp) {
+        flops += 1;
+      } else {
+        hasCopyOrMove = true;
+      }
+    }
+  }
+
+  const isPureCopy = flops === 0 && (hasCopyOrMove || !hasObservabilityIo);
+  return { isPureCopy, flopsPerIter: flops, hasObservabilityIo };
+}
+
+/**
+ * Checks whether `loopStartOffset` inside a function body is enclosed by an `if (...)` guard
+ * matching periodic sampling (`step % N == 0`, `(id & mask) == 0`) or debug/dump/trace/log flags.
+ */
+function hasObservabilityEnclosingGuard(cleanSrc, fnOpenBrace, loopStartOffset) {
+  const prefix = cleanSrc.slice(fnOpenBrace + 1, loopStartOffset);
+  if (!prefix.includes('if')) return false;
+
+  const openGuards = []; // stack of boolean (`true` if this `{` belongs to an observability `if`)
+  let pendingIfObs = false;
+  let i = 0;
+  let inStr = null;
+
+  while (i < prefix.length) {
+    const ch = prefix[i];
+    if (inStr) {
+      if (ch === '\\' && i + 1 < prefix.length) { i += 2; continue; }
+      if (ch === inStr) inStr = null;
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { inStr = ch; i++; continue; }
+
+    if (ch === 'i' && prefix[i + 1] === 'f' && (i === 0 || !/[A-Za-z0-9_]/.test(prefix[i - 1])) && !/[A-Za-z0-9_]/.test(prefix[i + 2] || '')) {
+      let p = i + 2;
+      while (p < prefix.length && /\s/.test(prefix[p])) p++;
+      if (prefix[p] === '(') {
+        const close = findMatchingParen(prefix, p);
+        const cond = prefix.slice(p + 1, close);
+        pendingIfObs = OBS_GUARD_COND_RE.test(cond);
+        i = close + 1;
+        continue;
+      }
+    }
+
+    if (ch === '{') {
+      openGuards.push(pendingIfObs);
+      pendingIfObs = false;
+      i++;
+      continue;
+    }
+    if (ch === '}') {
+      if (openGuards.length > 0) openGuards.pop();
+      pendingIfObs = false;
+      i++;
+      continue;
+    }
+    if (ch === ';') {
+      pendingIfObs = false;
+      i++;
+      continue;
+    }
+    i++;
+  }
+
+  return pendingIfObs || openGuards.some(Boolean);
+}
+
 const INTENTIONAL_PRAGMA_RE = /(?:\/\/\s*mouselens:\s*(?:intentional|keep-stride)\b|\/\*\s*mouselens:\s*(?:intentional|keep-stride)\s*\*\/)/i;
 
 function hasIntentionalPragma(rawLinesOrSrc, startLine, endLine) {
@@ -648,7 +888,7 @@ function extractFunctions(cleanSrc, rawSrc, lineStarts) {
   return scanBraceBalancedFunctions(cleanSrc, rawSrc, lineStarts, { cudaOnly: false });
 }
 
-function extractLoopsInRange(cleanSrc, rawSrc, rawLines, lineStarts, rangeStart, rangeEnd, fnMeta, structSizes) {
+function extractLoopsInRange(cleanSrc, rawSrc, rawLines, lineStarts, debugRanges, rangeStart, rangeEnd, fnMeta, structSizes) {
   const loops = [];
   const loopRe = /\b(for|while)\s*\(/g;
   loopRe.lastIndex = rangeStart;
@@ -820,10 +1060,16 @@ function extractLoopsInRange(cleanSrc, rawSrc, rawLines, lineStarts, rangeStart,
     const id = `${fnMeta.name}#L${innerStartLine}`;
     const intentionalContract = hasIntentionalPragma(rawLines, startLine, endLine);
     const hasInPlaceDependence = dims >= 2 && Boolean(output && inputs.includes(output));
+    const payload = classifyLoopPayload(activeBody, { hasAtomics: false, isCuda: false });
+    const inDebugBlock = isLineInRanges(debugRanges, startLine);
+    const hasObsGuard = hasObservabilityEnclosingGuard(cleanSrc, fnMeta.openBrace, m.index);
+    const loopRole = (inDebugBlock || hasObsGuard || payload.hasObservabilityIo)
+      ? 'observability-guarded'
+      : (payload.isPureCopy ? 'data-copy' : 'compute');
     const phases = extractCpuLoopPhases(loopClean, startLine, innerStartLine, {
       layoutOrder,
       strideElems,
-      intentionalContract,
+      intentionalContract: intentionalContract || loopRole === 'data-copy' || loopRole === 'observability-guarded',
       runtimeStrideKind,
       strideSymbol
     });
@@ -844,6 +1090,9 @@ function extractLoopsInRange(cleanSrc, rawSrc, rawLines, lineStarts, rangeStart,
       phases,
       preCompile: {
         shape,
+        loopRole,
+        isPureCopy: payload.isPureCopy,
+        flopsPerIter: payload.flopsPerIter,
         dims,
         nestDepth,
         layoutOrder,
@@ -1147,6 +1396,7 @@ function hasSuspectFp64InCuda(snippetClean, params, elemBytes) {
 export function parseCudaPreCompile(srcText, fileName = 'kernels.cu') {
   const raw = String(srcText || '').replace(/\r\n/g, '\n');
   const rawLines = raw.split('\n');
+  const debugRanges = extractDebugPreprocessorRanges(rawLines);
   const clean = neutralizeAlternatePreprocessorBranches(stripCommentsPreserveLines(raw));
   const lineStarts = buildLineStarts(clean);
   const functions = [];
@@ -1250,6 +1500,12 @@ export function parseCudaPreCompile(srcText, fileName = 'kernels.cu') {
     const shape = isDynamicShared && !shDecl2d
       ? 'dynamic-shared'
       : (shDecl2d ? 'shared-tile' : (cudaRole === 'device' ? 'gpu-device' : 'gpu-map'));
+    const cudaBody = snippetClean.slice(snippetClean.indexOf('{') + 1, snippetClean.lastIndexOf('}'));
+    const payload = classifyLoopPayload(cudaBody, { hasAtomics: hasGlobalAtomics, isCuda: true });
+    const inDebugBlock = isLineInRanges(debugRanges, startLine);
+    const loopRole = (inDebugBlock || payload.hasObservabilityIo)
+      ? 'observability-guarded'
+      : ((payload.isPureCopy && shape !== 'shared-tile') ? 'data-copy' : 'compute');
     const layoutOrder = isDynamicShared && !shDecl2d
       ? 'dynamic-shared'
       : (shDecl2d
@@ -1277,6 +1533,9 @@ export function parseCudaPreCompile(srcText, fileName = 'kernels.cu') {
       phases,
       preCompile: {
         shape,
+        loopRole,
+        isPureCopy: payload.isPureCopy,
+        flopsPerIter: payload.flopsPerIter,
         cudaRole,
         dims: shDecl2d ? 2 : 1,
         nestDepth: 1,
@@ -1318,6 +1577,7 @@ export function parsePreCompile(srcText, fileName = 'kernels.cpp') {
   }
   const raw = String(srcText || '').replace(/\r\n/g, '\n');
   const rawLines = raw.split('\n');
+  const debugRanges = extractDebugPreprocessorRanges(rawLines);
   const clean = neutralizeAlternatePreprocessorBranches(stripCommentsPreserveLines(raw));
   const lineStarts = buildLineStarts(clean);
   const structSizes = extractStructSizes(clean);
@@ -1325,7 +1585,7 @@ export function parsePreCompile(srcText, fileName = 'kernels.cpp') {
   const loops = [];
 
   for (const fn of fns) {
-    const fnLoops = extractLoopsInRange(clean, raw, rawLines, lineStarts, fn.openBrace + 1, fn.closeBrace, fn, structSizes);
+    const fnLoops = extractLoopsInRange(clean, raw, rawLines, lineStarts, debugRanges, fn.openBrace + 1, fn.closeBrace, fn, structSizes);
     loops.push(...fnLoops);
   }
 

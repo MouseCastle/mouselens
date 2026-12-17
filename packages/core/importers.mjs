@@ -587,6 +587,8 @@ function parsePythonFrameName(name = '') {
   return { file: m[1].trim(), line: parseInt(m[2], 10), func: m[3].trim() };
 }
 
+const KINETO_COMPUTE_OP_RE = /\b(?:aten::linear|aten::mm|aten::addmm|aten::bmm|aten::matmul|aten::conv\w*|aten::scaled_dot_product_attention)\b/i;
+
 function hasNonContiguousInputStrides(args) {
   if (!args || typeof args !== 'object') return false;
   let strides = args['Input Strides'] ?? args.input_strides;
@@ -664,7 +666,9 @@ export function parseKinetoTrace(jsonText, { criticalThresholdPct = 5.0 } = {}) 
           ts,
           dur,
           name,
+          isComputeOp: KINETO_COMPUTE_OP_RE.test(name),
           isContigCopy: /\b(?:aten::contiguous|aten::_to_copy)\b/i.test(name),
+          isCloneOp: /\baten::clone\b/i.test(name),
           nonContiguousInput: hasNonContiguousInputStrides(ev.args)
         });
       }
@@ -714,6 +718,8 @@ export function parseKinetoTrace(jsonText, { criticalThresholdPct = 5.0 } = {}) 
         gpuUs: 0,
         cpuUs: 0,
         contigCopyUs: 0,
+        cloneUs: 0,
+        hasComputeOp: false,
         nonContiguousInput: false,
         gridBlocks: null,
         blockThreads: null,
@@ -746,15 +752,17 @@ export function parseKinetoTrace(jsonText, { criticalThresholdPct = 5.0 } = {}) 
     }
   }
 
-  // Attribute `cpu_op` non-contiguous strides and hidden `aten::contiguous` / `_to_copy` durations
+  // Attribute `cpu_op` compute ops, non-contiguous strides, hidden `aten::contiguous`, and standalone `aten::clone`
   let totalCpuOpUs = 0;
   for (const op of cpuOps) {
     totalCpuOpUs += op.dur;
-    if (!op.isContigCopy && !op.nonContiguousInput) continue;
+    if (!op.isComputeOp && !op.isContigCopy && !op.isCloneOp && !op.nonContiguousInput) continue;
     const frame = findEnclosingPyFrame(op.tid, op.ts);
     if (!frame) continue;
     const rec = touch(frame);
+    if (op.isComputeOp) rec.hasComputeOp = true;
     if (op.isContigCopy) rec.contigCopyUs += op.dur;
+    if (op.isCloneOp) rec.cloneUs += op.dur;
     if (op.nonContiguousInput) rec.nonContiguousInput = true;
   }
 
@@ -779,9 +787,10 @@ export function parseKinetoTrace(jsonText, { criticalThresholdPct = 5.0 } = {}) 
   const entries = [];
   for (const rec of byLoc.values()) {
     const contigPct = (rec.contigCopyUs / contigDenom) * 100;
-    const flagNonContig = Boolean(rec.nonContiguousInput || contigPct >= 5.0);
+    const flagNonContig = Boolean(rec.hasComputeOp && (rec.nonContiguousInput || contigPct >= 5.0));
+    const flagRetentionCopy = Boolean(!rec.hasComputeOp && (rec.cloneUs > 0 || (rec.contigCopyUs > 0 && !rec.nonContiguousInput)));
     const primaryUs = totalGpuUs > 0 ? rec.gpuUs : rec.cpuUs;
-    if (totalGpuUs > 0 && rec.gpuUs === 0 && rec.syncs === 0 && !flagNonContig) continue;
+    if (totalGpuUs > 0 && rec.gpuUs === 0 && rec.syncs === 0 && !flagNonContig && !flagRetentionCopy) continue;
     const pctTime = Number(Math.min(100, (primaryUs / denom) * 100).toFixed(1));
     const tinyGrid = Boolean(totalGpuUs > 0 && pctTime >= 10 && rec.gridBlocks !== null && rec.gridBlocks > 0 && rec.gridBlocks <= 24);
     const dynSmemCliff = Boolean(rec.sharedMemBytes >= 49152);
@@ -792,17 +801,23 @@ export function parseKinetoTrace(jsonText, { criticalThresholdPct = 5.0 } = {}) 
     if (tinyGrid) tags.push(`⚠ tiny-grid ${rec.gridBlocks} blks`);
     if (dynSmemCliff) tags.push(`⚠ smem ${(rec.sharedMemBytes / 1024).toFixed(0)}KB`);
     if (flagNonContig) tags.push('⚠ non-contiguous view -> .contiguous() copy');
+    else if (flagRetentionCopy) tags.push('[retention copy]');
     if (rec.func) tags.push(rec.func);
+
+    const critical = flagRetentionCopy
+      ? (pctTime >= 15.0 || rec.syncs > 0 || tinyGrid || dynSmemCliff)
+      : (pctTime >= criticalThresholdPct || rec.syncs > 0 || flagNonContig || tinyGrid || dynSmemCliff);
 
     const entry = {
       file: rec.file,
       line: rec.line,
       func: rec.func,
       pctTime,
-      critical: pctTime >= criticalThresholdPct || rec.syncs > 0 || flagNonContig || tinyGrid || dynSmemCliff,
+      critical,
       tag: tags.join(' · ')
     };
     if (flagNonContig) entry.nonContiguousView = true;
+    if (flagRetentionCopy) entry.retentionCopy = true;
     if (rec.gridBlocks !== null) entry.gridBlocks = rec.gridBlocks;
     if (rec.blockThreads !== null) entry.blockThreads = rec.blockThreads;
     if (rec.sharedMemBytes > 0) {

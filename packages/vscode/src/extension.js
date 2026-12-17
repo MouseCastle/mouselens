@@ -399,18 +399,51 @@ async function activate(context) {
         })
         : null;
 
+      const [loopStart, loopEnd] = loop.source.loopLines || [lnIdx + 1, lnIdx + 1];
+      const cursorInLoop = cursorLine >= loopStart && cursorLine <= loopEnd;
+      const loopRole = st.pre?.loopRole || 'compute';
+      const isObsGuarded = loopRole === 'observability-guarded';
+      const isQuietCopy = loopRole === 'data-copy' && !((ov?.pctTime ?? 0) >= 15);
+      const isLibcIdiom = Boolean(st.post?.isLibcCopyIdiom);
+
+      if (isObsGuarded) {
+        if (cursorInLoop) {
+          offCritRanges.push({ range, renderOptions: { after: { contentText: '⚪ [sink:guarded]' } } });
+        }
+        continue;
+      }
+
       if (ov && !ov.critical && !hasMeasuredRuntime) {
         offCritRanges.push({ range, renderOptions: { after: { contentText: core.formatOverlayBadge(ov) } } });
       } else if (st.dirty || !st.post) {
         const ovPrefix = ov ? `${core.formatOverlayBadge(ov)} · ` : '';
-        preRanges.push({
+        const preTxt = isQuietCopy
+          ? `${ovPrefix}ℹ [copy/stage · s${st.pre.strideElems} · compile]`
+          : `${ovPrefix}✎ PRE · ${st.pre.shape} · s${st.pre.strideElems} · compile`;
+        (isQuietCopy ? infoRanges : preRanges).push({
           range,
-          renderOptions: { after: { contentText: `${ovPrefix}✎ PRE · ${st.pre.shape} · s${st.pre.strideElems} · compile` } }
+          renderOptions: { after: { contentText: preTxt } }
+        });
+      } else if (isLibcIdiom) {
+        const idiomName = String(st.post.vecCode || 'IDIOMS:memcpy').replace(/^IDIOMS:/, '');
+        const pinTag = st.hasBaseline ? (st.baselineSource === 'git-head' ? ' · 📌HEAD' : ' · 📌') : '';
+        const ovPrefix = ov ? `${core.formatOverlayBadge(ov)} · ` : '';
+        okRanges.push({
+          range,
+          renderOptions: { after: { contentText: `${ovPrefix}✓ libc ${idiomName} · [mem-bw]${pinTag}` } }
         });
       } else if (st.delta && st.delta.status !== 'unchanged') {
         const isWarn = st.delta.status === 'regressed' || st.delta.contractStatus === 'verify-contract';
         const ovPrefix = ov ? `${core.formatOverlayBadge(ov)} · ` : '';
         (isWarn ? warnRanges : okRanges).push({ range, renderOptions: { after: { contentText: `${ovPrefix}${st.delta.inlineBadge}` } } });
+      } else if (isQuietCopy) {
+        const pinTag = st.hasBaseline ? (st.baselineSource === 'git-head' ? ' · 📌HEAD' : ' · 📌') : '';
+        const ovPrefix = ov ? `${core.formatOverlayBadge(ov)} · ` : '';
+        const memPct = Math.round(((st.targetKind === 'gpu' ? st.post.sectorUtil : st.post.cacheUtil) ?? 1) * 100);
+        const copyTxt = st.targetKind === 'gpu'
+          ? `${ovPrefix}ℹ [copy/stage · ${st.post.activeLanes}/32w · mem ${memPct}%]${pinTag}`
+          : `${ovPrefix}ℹ [copy/stage · ${st.post.lanes}× · ${st.post.stepBytes}B · mem ${memPct}%]${pinTag}`;
+        infoRanges.push({ range, renderOptions: { after: { contentText: copyTxt } } });
       } else if (st.pre.intentionalContract) {
         const pinTag = st.hasBaseline ? (st.baselineSource === 'git-head' ? ' · 📌HEAD' : ' · 📌') : '';
         const ovPrefix = ov ? `${core.formatOverlayBadge(ov)} · ` : '';
@@ -606,6 +639,9 @@ async function activate(context) {
             ? `${ovEntry.measuredActiveLanes.toFixed(1)}/32w`
             : `${st.post.activeLanes}/32w`;
           postChip = `\`GPU ${st.gpuArch}: ${warpDisp} · ${st.post.registers} regs · occ ${occVal}%${st.post.hasDynamicSmem && !(ovEntry && ovEntry.dynamicSmemBytes > 0) ? '*' : ''} · [${bn}]\``;
+        } else if (st.post.isLibcCopyIdiom) {
+          const idiomName = String(st.post.vecCode || 'IDIOMS:memcpy').replace(/^IDIOMS:/, '');
+          postChip = `\`POST: ✓ libc ${idiomName} · [mem-bw]\``;
         } else {
           const bn = st.post.bottleneck ? st.post.bottleneck.primary : 'mem-bw';
           const vl = st.post.versionedLoop;
@@ -621,7 +657,7 @@ async function activate(context) {
         const contractLine = (st.delta && Array.isArray(st.delta.contractWarnings) && st.delta.contractWarnings.length > 0)
           ? `  \n⚠ **Contract Check:** ${st.delta.contractWarnings.join(' · ')}`
           : '';
-        const fixes = core.computeFixHints({ pre: st.pre, post: st.post, targetKind: st.targetKind });
+        const fixes = core.computeFixHints({ pre: st.pre, post: st.post, targetKind: st.targetKind, overlay: ovEntry });
         const fixLine = fixes.length > 0 ? `  \n**${fixes[0].labelPrefix || 'Fix'}:** \`${fixes[0].short}\`` : '';
         let specTable = '';
         if (st.post && !st.dirty && st.post.specSummary && st.post.specSummary.total > 1 && Array.isArray(st.post.specializations)) {
@@ -643,7 +679,11 @@ async function activate(context) {
       provideCodeActions(doc, range) {
         const st = findLoopAtLine(doc, range.start.line + 1);
         if (!st) return [];
-        const fixes = core.computeFixHints({ pre: st.pre, post: st.post, targetKind: st.targetKind });
+        const ovCtx = getOverlayForDoc(doc);
+        const ovEntry = ovCtx && ovCtx.overlay
+          ? core.matchOverlayForLine(ovCtx.overlay, doc.fileName, range.start.line + 1, ovCtx.root, doc.getText())
+          : null;
+        const fixes = core.computeFixHints({ pre: st.pre, post: st.post, targetKind: st.targetKind, overlay: ovEntry });
         const actions = [];
         for (const f of fixes) {
           if (f.editKind === 'pad-shared') {

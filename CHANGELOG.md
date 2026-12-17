@@ -4,6 +4,13 @@ All notable changes to `mouselens` are documented here.
 Package versions (`package.json` & `packages/vscode/package.json`) follow Lockstep SemVer (`0.MINOR.PATCH` pre-1.0).
 `IR_SCHEMA_VERSION` (`packages/core/ir.mjs`) is bumped independently only when the IR schema contract changes.
 
+## [0.8.0] - 2026-12-17
+- **Compute-Loop Prioritization, Calm Retention-Copy Mode, Compiler `memcpy` Idiom Recognition & Guarded Observability-Sink Suppression (`pre-ast.mjs`, `dwarf-asm.mjs`, `clang.mjs`, `gcc.mjs`, `msvc.mjs`, `fixes.mjs`, `scope-filter.mjs`, `importers.mjs`, `overlay.mjs`, `extension.js`)**:
+  - **Mechanical `loopRole` Classification (`pre-ast.mjs`)**: Stripped balanced `[...]` subscript address math before checking payload FLOPs (`isPureCopy`, `flopsPerIter`), tracked `#ifdef DEBUG` / `#ifndef NDEBUG` / `#if 0` ranges, enclosing periodic/debug/dump `if` guards, and logging I/O (`printf`/`spdlog::`/`LOG_`/`fwrite`), emitting `preCompile.loopRole`: `'observability-guarded'` | `'data-copy'` | `'compute'`.
+  - **Compiler `memcpy`/`memset` Loop-Idiom Recognition (`dwarf-asm.mjs`, `clang.mjs`, `gcc.mjs`, `msvc.mjs`)**: Recognized `call memcpy`/`__memcpy_chk`/`memmove`/`memset`/`bzero` (x86 & ARM64 `bl`) and `rep movs*`/`rep stos*` idioms as `IDIOMS:memcpy` / `IDIOMS:memset` (`isLibcCopyIdiom: true`, `cacheUtil = 1.0`, `bottleneck.primary = 'mem-bw'`), rendering calm `✓ libc memcpy · [mem-bw]` instead of false `⚠ 1× · NOVEC` warnings.
+  - **Calm Retention-Copy Presentation & Compute-First Density Gating (`fixes.mjs`, `scope-filter.mjs`, `extension.js`)**: Suppressed false optimization nags on `observability-guarded` sinks (hidden unless cursor is inside → `⚪ [sink:guarded]`), `isLibcCopyIdiom`, and `data-copy` frame-archiving loops (`ℹ [copy/stage · ...]`, unless runtime overlay proves `>= 15%` critical time); weighted `scope-filter.mjs` (`compute` `+250` / `data-copy` `-180` / `observability-guarded` `-600`) so compute kernels win `smart` badge slots.
+  - **Kineto Standalone `.clone()` vs Compute Non-Contiguous View (`importers.mjs`, `overlay.mjs`)**: Flagged `⚠ non-contiguous view -> .contiguous() copy` only when paired with a compute operator (`aten::linear`/`mm`/`matmul`/`conv*`/`sdpa`), tagging standalone snapshot `aten::clone` copies as `[retention copy]` (`critical` only if `>= 15%`, `npm test`: 65 tests).
+
 ## [0.7.1] - 2026-12-17
 - **Loop-Versioning Tail Noise Suppression & Wide-Form NCU / Webview Sync (`dwarf-asm.mjs`, `fixes.mjs`, `importers.mjs`, `extension.js`)**:
   - Updated `parseDwarfAsm` label matching to strip trailing `#`/`//`/`;` comments so Clang basic-block headers (`.LBB1_6: # =>This Inner Loop Header`) split identically to GCC.

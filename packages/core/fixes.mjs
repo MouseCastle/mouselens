@@ -24,12 +24,16 @@ function makeHint(safety, fields) {
   };
 }
 
-export function computeFixHints({ pre, post, targetKind = 'cpu' } = {}) {
+export function computeFixHints({ pre, post, targetKind = 'cpu', overlay = null } = {}) {
   const hints = [];
   if (!pre && !post) return hints;
 
-  // Respect acknowledged intentional data contracts (zero optimization nagging)
+  // Respect acknowledged intentional data contracts, guarded observability sinks, and compiler libc memcpy/memset idioms
   if (pre?.intentionalContract === true) return hints;
+  if (pre?.loopRole === 'observability-guarded') return hints;
+  if (post?.isLibcCopyIdiom === true) return hints;
+
+  const isQuietDataCopy = pre?.loopRole === 'data-copy' && !((overlay?.pctTime ?? 0) >= 15);
 
   if (targetKind === 'gpu') {
     const bankWay = post?.bankConflictWay ?? pre?.bankConflictWay ?? 1;
@@ -133,7 +137,7 @@ export function computeFixHints({ pre, post, targetKind = 'cpu' } = {}) {
       }));
     }
 
-    if (primary === 'uncoalesced' || ((pre?.strideElems || 1) > 1 && pre?.shape !== 'shared-tile')) {
+    if (!isQuietDataCopy && (primary === 'uncoalesced' || ((pre?.strideElems || 1) > 1 && pre?.shape !== 'shared-tile'))) {
       const s = post?.strideElems || pre?.strideElems || 2;
       const utilPct = Math.round((post?.sectorUtil ?? (1 / s)) * 100);
       hints.push(makeHint('CONTRACT_LAYOUT', {
@@ -146,6 +150,9 @@ export function computeFixHints({ pre, post, targetKind = 'cpu' } = {}) {
     }
     return hints;
   }
+
+  // Suppress layout-mutating / vectorization nags on pure data-copy / frame-archiving loops unless proven >=15% critical
+  if (isQuietDataCopy) return hints;
 
   // CPU fixes & contract tradeoffs
   const vecReason = String(post?.vecReason || '');

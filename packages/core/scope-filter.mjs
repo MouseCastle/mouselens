@@ -55,9 +55,15 @@ function scoreLoopSignal(loop, { cursorLine = 0, overlayHotLines = new Set(), ac
   if (post?.vecCode === 'NOVEC' || post?.vecCode === 'C5002') score += 120;
   if (post?.spillBytes > 0) score += 280;
 
-  // PRE mechanical severity (when uncompiled)
+  // Role prioritization: compute kernels win slots over data-copy and guarded observability sinks
   const pre = loop.preCompile;
-  if (!post && pre) {
+  const role = pre?.loopRole || 'compute';
+  if (role === 'compute') score += 250;
+  else if (role === 'data-copy') score -= 180;
+  else if (role === 'observability-guarded') score -= 600;
+
+  // PRE mechanical severity (when uncompiled)
+  if (!post && pre && role === 'compute') {
     if (pre.bankConflictWay > 1) score += 180;
     if (pre.hasSuspectFp64Literal) score += 160;
     if (pre.hasBranch && loop.targetKind === 'gpu') score += 140;
@@ -66,7 +72,7 @@ function scoreLoopSignal(loop, { cursorLine = 0, overlayHotLines = new Set(), ac
   }
 
   // Tie-breaker: preserve source order slightly
-  return { score, innerLine, inCursorFunc };
+  return { score, innerLine, inCursorFunc, onCursorLoop };
 }
 
 /**
@@ -87,8 +93,46 @@ export function filterLoopsForDisplay(loops, {
   const list = Array.isArray(loops) ? loops : [];
   const totalCount = list.length;
 
-  if (totalCount === 0 || mode === 'all' || (mode === 'smart' && totalCount <= maxBadges)) {
+  if (totalCount === 0 || mode === 'all') {
     return { visibleLoops: list, hiddenCount: 0, totalCount };
+  }
+
+  if (mode === 'smart') {
+    // Exclude guarded observability sinks unless cursor is directly inside the loop
+    const smartEligible = list.filter(l => {
+      if (l.preCompile?.loopRole !== 'observability-guarded') return true;
+      const [lS, lE] = l.source?.loopLines || [0, 0];
+      return cursorLine > 0 && cursorLine >= lS && cursorLine <= lE;
+    });
+    if (smartEligible.length <= maxBadges) {
+      return { visibleLoops: smartEligible, hiddenCount: totalCount - smartEligible.length, totalCount };
+    }
+    const overlayHotLines = new Set();
+    for (const ov of (overlayEntries || [])) {
+      if (ov && (ov.critical === true || (ov.pctTime != null && ov.pctTime >= 5))) {
+        overlayHotLines.add(ov.line);
+      }
+    }
+
+    const scored = smartEligible.map((loop, idx) => ({
+      loop,
+      idx,
+      ...scoreLoopSignal(loop, { cursorLine, overlayHotLines, activeProfile, deltaById })
+    }));
+
+    const cap = Math.max(1, Number(maxBadges) || 14);
+    const selected = scored
+      .slice()
+      .sort((a, b) => (b.score - a.score) || (a.idx - b.idx))
+      .slice(0, cap)
+      .sort((a, b) => a.idx - b.idx)
+      .map(x => x.loop);
+
+    return {
+      visibleLoops: selected,
+      hiddenCount: totalCount - selected.length,
+      totalCount
+    };
   }
 
   if (mode === 'cursorFunctionOnly') {
@@ -103,32 +147,5 @@ export function filterLoopsForDisplay(loops, {
     return { visibleLoops: visible, hiddenCount: totalCount - visible.length, totalCount };
   }
 
-  // `smart` density mode on large files (> maxBadges)
-  const overlayHotLines = new Set();
-  for (const ov of (overlayEntries || [])) {
-    if (ov && (ov.critical === true || (ov.pctTime != null && ov.pctTime >= 5))) {
-      overlayHotLines.add(ov.line);
-    }
-  }
-
-  const scored = list.map((loop, idx) => ({
-    loop,
-    idx,
-    ...scoreLoopSignal(loop, { cursorLine, overlayHotLines, activeProfile, deltaById })
-  }));
-
-  // Sort by descending score, then original source order; slice to `maxBadges`
-  const cap = Math.max(1, Number(maxBadges) || 14);
-  const selected = scored
-    .slice()
-    .sort((a, b) => (b.score - a.score) || (a.idx - b.idx))
-    .slice(0, cap)
-    .sort((a, b) => a.idx - b.idx)
-    .map(x => x.loop);
-
-  return {
-    visibleLoops: selected,
-    hiddenCount: totalCount - selected.length,
-    totalCount
-  };
+  return { visibleLoops: list, hiddenCount: 0, totalCount };
 }
