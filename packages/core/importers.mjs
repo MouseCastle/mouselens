@@ -349,7 +349,7 @@ export function parseNcuCsv(csvText, {
     let dataStart = headerIdx + 1;
     if (dataStart < lines.length) {
       const probe = parseCsvLine(lines[dataStart]);
-      if (probe.some(c => /^(?:ns|us|ms|s|%|usecond|nsecond|msecond|second)$/i.test(c.trim()))) {
+      if (probe.some(c => /^(?:ns|us|ms|s|%|usecond|nsecond|msecond|second|byte|bytes|kbyte|kbytes|mbyte|mbytes|gbyte|gbytes|thread|threads|warp|warps|block|blocks|sector|sectors|cycle|cycles|inst|insts)$/i.test(c.trim()))) {
         unitRow = probe;
         dataStart++;
       }

@@ -4,6 +4,12 @@ All notable changes to `mouselens` are documented here.
 Package versions (`package.json` & `packages/vscode/package.json`) follow Lockstep SemVer (`0.MINOR.PATCH` pre-1.0).
 `IR_SCHEMA_VERSION` (`packages/core/ir.mjs`) is bumped independently only when the IR schema contract changes.
 
+## [0.7.1] - 2026-12-17
+- **Loop-Versioning Tail Noise Suppression & Wide-Form NCU / Webview Sync (`dwarf-asm.mjs`, `fixes.mjs`, `importers.mjs`, `extension.js`)**:
+  - Updated `parseDwarfAsm` label matching to strip trailing `#`/`//`/`;` comments so Clang basic-block headers (`.LBB1_6: # =>This Inner Loop Header`) split identically to GCC.
+  - Unified dual-loop versioning gating (`!pre.restrict || minVectorTripCount >= post.lanes * 2 || aliasGuarded`) across `fixes.mjs`, Hover, and inline badges so clean `__restrict` loops with normal `n % VF` scalar tail remainders emit zero noisy fallback warnings.
+  - Widened wide-form NCU unit-row detection (`byte|kbyte|mbyte|gbyte|thread|warp|block|sector|cycle|inst`), synced Micro-Scope Webview `hdr` / `facts` occupancy live when `Dyn SMEM` pills are clicked, and relaxed the 12k-LoC CI cold-start timing guard to `300ms` (`npm test`: 61 tests).
+
 ## [0.7.0] - 2026-12-17
 - **Loop-Versioning Guard, Dynamic-SMEM 0ms What-If, Data-Dependent Divergence/Atomics & Runtime Launch Geometry (`dwarf-asm.mjs`, `clang.mjs`, `gcc.mjs`, `pre-ast.mjs`, `cuda.mjs`, `ir.mjs`, `fixes.mjs`, `micro-scope.js`, `micro-svg.mjs`, `importers.mjs`, `overlay.mjs`, `extension.js`)**:
   - **Compiler Loop-Versioning ("Fake Vectorization") Detector (`dwarf-asm.mjs`, `clang.mjs`, `gcc.mjs`, `fixes.mjs`, `extension.js`)**: Recorded basic-block labels in `parseDwarfAsm` to separate vector blocks from `>=3`-instruction scalar fallback blocks (excluding 1–2 instruction reduction epilogues), extracted pre-loop trip-count guards (`cmpl $IMM` / `cmp wN, #IMM`), propagated `versionedLoop: { dualLoop, minVectorTripCount, aliasGuarded }`, and surfaced `[guarded: N≥32 · alias]` + `Hint [runtime-fallback]`.

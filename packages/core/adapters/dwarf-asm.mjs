@@ -91,8 +91,8 @@ export function parseDwarfAsm(asmText, targetFile = null) {
     const t = raw.trim();
     if (!t) continue;
 
-    // Function or basic-block label (`.LBB0_2:`, `.L3:`, `LBB0_4:`, `fn_name:`)
-    if (/^[A-Za-z_.$][\w.$@]*:$/.test(t)) {
+    // Function or basic-block label (`.LBB0_2:`, `.LBB1_6: # =>This Inner Loop Header`, `.L3:`, `fn_name:`)
+    if (/^[A-Za-z_.$][\w.$@]*:(?:\s*(?:#|\/\/|;).*)?$/.test(t)) {
       curBlockId++;
       if (!t.startsWith('.L') && !t.startsWith('LBB')) {
         inFuncPrologue = true;

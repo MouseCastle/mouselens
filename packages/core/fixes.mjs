@@ -161,8 +161,16 @@ export function computeFixHints({ pre, post, targetKind = 'cpu' } = {}) {
   }
 
   const guards = post?.guardBranches ?? 0;
-  if (post?.lanes > 1 && post?.versionedLoop?.dualLoop) {
-    const minTrip = post.versionedLoop.minVectorTripCount || post.lanes;
+  const vl = post?.versionedLoop;
+  const warnVersionedFallback = Boolean(
+    post?.lanes > 1 && vl && vl.dualLoop && (
+      pre?.restrict === false ||
+      (vl.minVectorTripCount || 0) >= post.lanes * 2 ||
+      vl.aliasGuarded
+    )
+  );
+  if (warnVersionedFallback) {
+    const minTrip = vl.minVectorTripCount || post.lanes;
     const aliasPart = pre?.restrict === false ? ' or pointers overlap (missing __restrict)' : '';
     hints.push(makeHint('GUARD_ALIAS', {
       labelPrefix: 'Hint [runtime-fallback]',

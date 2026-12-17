@@ -450,7 +450,7 @@ async function activate(context) {
         const pinTag = st.hasBaseline ? (st.baselineSource === 'git-head' ? ' · 📌HEAD' : ' · 📌') : '';
         const memTag = measuredUtil != null ? ` · mem ${Math.round(measuredUtil * 100)}%` : '';
         const vl = st.post.versionedLoop;
-        const guardTag = (st.post.lanes > 1 && vl && vl.dualLoop && (!st.pre.restrict || vl.minVectorTripCount >= 16))
+        const guardTag = (st.post.lanes > 1 && vl && vl.dualLoop && (!st.pre.restrict || (vl.minVectorTripCount || 0) >= st.post.lanes * 2 || vl.aliasGuarded))
           ? ` · [guarded: N≥${vl.minVectorTripCount}${!st.pre.restrict ? ' · alias' : ''}]`
           : '';
         const ovPrefix = ov ? `${core.formatOverlayBadge(ov)} · ` : '';
@@ -609,7 +609,7 @@ async function activate(context) {
         } else {
           const bn = st.post.bottleneck ? st.post.bottleneck.primary : 'mem-bw';
           const vl = st.post.versionedLoop;
-          const guardChip = (st.post.lanes > 1 && vl && vl.dualLoop)
+          const guardChip = (st.post.lanes > 1 && vl && vl.dualLoop && (!st.pre.restrict || (vl.minVectorTripCount || 0) >= st.post.lanes * 2 || vl.aliasGuarded))
             ? ` · [guarded: N≥${vl.minVectorTripCount}${!st.pre.restrict ? ' · alias' : ''}]`
             : '';
           postChip = `\`POST: ${st.post.lanes}× (${st.post.regBits}b) · ${st.post.vecCode}${st.post.vecReason ? ':' + st.post.vecReason : ''} · [${bn}]${guardChip}\` · [/${activeProfile === 'fast' ? 'fp:precise' : 'fp:fast'}](command:mouselens.toggleProfile)`;
@@ -853,8 +853,20 @@ async function activate(context) {
               asmBox.classList.remove('open');
             } else if (isGpu) {
               const bn = post.bottleneck || { primary: 'mem-bw', arithIntensity: 0 };
-              hdr.textContent = post.activeLanes + '/32w · ' + post.registers + 'r · occ ' + post.occupancyPct + '%';
-              facts.innerHTML = '<span class="fc ' + (isBad(bn.primary) ? 'stale' : 'ok') + '">[' + esc(bn.primary) + ']</span><span class="fc">AI ' + bn.arithIntensity + '</span><span class="fc">smem ' + post.smemBytes + 'B</span>';
+              const dynOcc = assumedDynSmem != null
+                ? window.MouseLensScope.computeDynamicSmemOccupancy({
+                  arch: post.arch || 'sm_86',
+                  registers: post.registers || 32,
+                  staticSmemBytes: post.smemBytes || 0,
+                  dynamicSmemBytes: assumedDynSmem
+                })
+                : null;
+              const effOcc = dynOcc ? dynOcc.occupancyPct : post.occupancyPct;
+              const effSmemText = dynOcc
+                ? (Math.round(dynOcc.totalSmemBytes / 1024) + 'KB' + (dynOcc.requiresOptInSmem ? ' (>48KB opt-in)' : ''))
+                : (post.smemBytes + 'B');
+              hdr.textContent = post.activeLanes + '/32w · ' + post.registers + 'r · occ ' + effOcc + '%' + (dynOcc ? ' (dyn)' : '');
+              facts.innerHTML = '<span class="fc ' + ((isBad(bn.primary) || (dynOcc && dynOcc.occupancyPct < 50)) ? 'stale' : 'ok') + '">[' + esc(bn.primary) + ']</span><span class="fc">AI ' + bn.arithIntensity + '</span><span class="fc' + (dynOcc && dynOcc.requiresOptInSmem ? ' stale' : '') + '">smem ' + esc(effSmemText) + '</span>';
               aliasBtn.style.display = 'none';
               asmBtn.style.display = 'inline-block';
               asmBtn.classList.toggle('on', showAsm);
