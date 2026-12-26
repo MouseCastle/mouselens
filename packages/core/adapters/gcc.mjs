@@ -167,27 +167,61 @@ export function matchGccLoopPost(loopEntry, buildResult) {
     restrict: loopEntry.preCompile?.restrict !== false
   });
 
-  const isLibcCopyIdiom = Boolean(loopAsm?.libcCopyIdiom);
-  const lanes = isLibcCopyIdiom
+  const hasSymbolicStride = loopEntry.preCompile?.runtimeStrideKind === 'parametric-stride';
+  const hasConditionalIdiom = Boolean(loopAsm?.libcCopyIdiom && loopAsm?.hasConditionalIdiom);
+  const isUnconditionalIdiom = Boolean(loopAsm?.libcCopyIdiom) && !hasConditionalIdiom;
+  const lanes = (isUnconditionalIdiom || hasConditionalIdiom)
     ? 1
     : (vec?.vecBytes
       ? Math.max(1, Math.round(vec.vecBytes / elemBytes))
       : (loopAsm?.observedLanes || (vec?.code === 'VEC' ? Math.max(1, Math.round(16 / elemBytes)) : 1)));
-  const vecCode = isLibcCopyIdiom ? `IDIOMS:${loopAsm.libcCopyIdiom}` : (vec ? vec.code : 'NONE');
-  const vecReason = isLibcCopyIdiom ? null : (vec ? vec.reason : null);
+  const vecCode = isUnconditionalIdiom
+    ? `IDIOMS:${loopAsm.libcCopyIdiom}`
+    : (hasConditionalIdiom
+      ? `IDIOMS:${loopAsm.libcCopyIdiom} (conditional)`
+      : (vec ? vec.code : 'NONE'));
+  const vecReason = isUnconditionalIdiom
+    ? null
+    : (hasConditionalIdiom
+      ? (hasSymbolicStride ? 'conditional-idiom:stride==1-fastpath+scalar-strided-fallback' : 'conditional-idiom:fastpath+scalar-fallback')
+      : (vec ? vec.reason : null));
   const regBits = loopAsm ? Math.max(loopAsm.regBits, lanes * elemBytes * 8) : Math.max(32, lanes * elemBytes * 8);
-  const effCacheUtil = isLibcCopyIdiom ? 1.0 : cacheUtil;
+  const effCacheUtil = isUnconditionalIdiom
+    ? 1.0
+    : (hasConditionalIdiom && hasSymbolicStride ? null : cacheUtil);
+  const effStrideElems = isUnconditionalIdiom
+    ? 1
+    : (hasConditionalIdiom && hasSymbolicStride ? null : strideElems);
+  const effStepBytes = isUnconditionalIdiom
+    ? elemBytes
+    : (hasConditionalIdiom && hasSymbolicStride ? null : stepBytes);
 
   const stackSpills = loopAsm ? loopAsm.stackSpills : 0;
   const gatherScatterOps = loopAsm ? loopAsm.gatherScatterOps : 0;
-  const guardBranches = loopAsm ? loopAsm.guardBranches : 0;
+  const guardBranches = hasConditionalIdiom
+    ? Math.max(1, loopAsm?.guardBranches || 0)
+    : (loopAsm ? loopAsm.guardBranches : 0);
   const depChain = loopAsm ? loopAsm.depChain : 0;
   const arithIntensity = loopAsm ? loopAsm.arithIntensity : 0;
 
+  const versionedLoop = isUnconditionalIdiom
+    ? null
+    : (hasConditionalIdiom
+      ? {
+        ...(loopAsm.versionedLoop || { dualLoop: true, conditionalIdiom: loopAsm.libcCopyIdiom }),
+        fallbackPath: hasSymbolicStride ? 'scalar-strided-loop' : (loopAsm.versionedLoop?.fallbackPath || 'scalar-loop'),
+        fastPathStrideElems: 1,
+        fastPathCacheUtil: 1.0,
+        estimateScope: 'fast-path-only'
+      }
+      : (loopAsm?.versionedLoop || null));
+
   let primary = 'mem-bw';
-  if (isLibcCopyIdiom) primary = 'mem-bw';
+  if (isUnconditionalIdiom) primary = 'mem-bw';
+  else if (hasConditionalIdiom && hasSymbolicStride) primary = 'runtime-stride';
+  else if (hasConditionalIdiom) primary = 'scalar-fallback';
   else if (gatherScatterOps >= 2 || (loopEntry.preCompile.layoutOrder === 'aos' && lanes > 1)) primary = 'gather-scatter';
-  else if (effCacheUtil < 0.5) primary = 'cache-waste';
+  else if (effCacheUtil !== null && effCacheUtil < 0.5) primary = 'cache-waste';
   else if (vecCode === 'NOVEC' && lanes === 1) primary = 'scalar-fallback';
   else if (depChain >= 2 && lanes === 1) primary = 'latency-chain';
   else if (stackSpills > 0) primary = 'reg-spill';
@@ -198,16 +232,20 @@ export function matchGccLoopPost(loopEntry, buildResult) {
     compiler: buildResult.compiler,
     vecCode,
     vecReason,
-    isLibcCopyIdiom,
+    isLibcCopyIdiom: isUnconditionalIdiom,
+    isConditionalLibcIdiom: hasConditionalIdiom,
+    idiomFastPath: (isUnconditionalIdiom || hasConditionalIdiom) ? loopAsm.libcCopyIdiom : null,
+    cacheUtilScope: hasConditionalIdiom ? 'fast-path-only' : 'loop',
+    fastPathCacheUtil: hasConditionalIdiom ? 1.0 : null,
     regBits,
     lanes,
     unroll: 1,
     elemsPerIter: lanes,
-    stepBytes: isLibcCopyIdiom ? elemBytes : stepBytes,
-    strideElems: isLibcCopyIdiom ? 1 : strideElems,
+    stepBytes: effStepBytes,
+    strideElems: effStrideElems,
     cacheUtil: effCacheUtil,
     guardBranches,
-    versionedLoop: isLibcCopyIdiom ? null : (loopAsm?.versionedLoop || null),
+    versionedLoop,
     hasFma: Boolean(loopAsm?.hasFma),
     hasBranchlessMask: Boolean(loopAsm?.hasBranchlessMask),
     hasHorizontalMerge: loopEntry.preCompile.shape === 'reduce' && lanes > 1,

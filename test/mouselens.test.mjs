@@ -2878,4 +2878,157 @@ describe('mouselens v0.8.0 · Compute-Loop Prioritization, Calm Retention-Copy, 
     assert.equal(eFused.critical, true);
     assert.match(eFused.tag, /non-contiguous view -> \.contiguous\(\) copy/);
   });
+
+  it('ML-1: exposes conditional GCC memcpy + scalar strided fallback while keeping unconditional memcpy and fixed-stride controls intact', () => {
+    const strideCpp = [
+      'void copy_parametric(float* __restrict y, const float* __restrict x, int n, int s) {',
+      '  for (int i = 0; i < n; ++i) {',
+      '    y[i] = x[i * s];',
+      '  }',
+      '}',
+      'void copy_unit(float* __restrict y, const float* __restrict x, int n) {',
+      '  for (int i = 0; i < n; ++i) {',
+      '    y[i] = x[i];',
+      '  }',
+      '}',
+      'void copy_fixed_stride8(float* __restrict y, const float* __restrict x, int n) {',
+      '  for (int i = 0; i < n; ++i) {',
+      '    y[i] = x[i * 8];',
+      '  }',
+      '}'
+    ].join('\n');
+
+    const pre = analyzePre(strideCpp, { fileName: 'stride.cpp' });
+    const lParam = pre.loops.find(l => l.fnName === 'copy_parametric');
+    const lUnit = pre.loops.find(l => l.fnName === 'copy_unit');
+    const lFixed8 = pre.loops.find(l => l.fnName === 'copy_fixed_stride8');
+    assert.equal(lParam.preCompile.runtimeStrideKind, 'parametric-stride');
+    assert.equal(lFixed8.preCompile.strideElems, 8);
+
+    // 1) Deterministic DWARF assembly test matching GCC conditional memcpy + scalar fallback
+    const gccDualAsm = [
+      '\t.file 1 "stride.cpp"',
+      '_Z15copy_parametricPfPKfii:',
+      '.LBB2:',
+      '\t.loc 1 2 21',
+      '\ttestl %edx, %edx',
+      '\tjle .L1',
+      '\tcmpl $1, %ecx',
+      '\tjne .L8',
+      '\t.loc 1 3 10',
+      '\tsalq $2, %rdx',
+      '\tjmp memcpy@PLT',
+      '.L4:',
+      '\t.loc 1 3 10',
+      '\tmovss (%rsi), %xmm0',
+      '\t.loc 1 2 21',
+      '\taddq $4, %rdi',
+      '\taddq %rcx, %rsi',
+      '\t.loc 1 3 10',
+      '\tmovss %xmm0, -4(%rdi)',
+      '\t.loc 1 2 21',
+      '\tcmpq %rax, %rdi',
+      '\tjne .L4',
+      '.L1:',
+      '\tret',
+      '_Z9copy_unitPfPKfi:',
+      '.LBB4:',
+      '\t.loc 1 7 21',
+      '\ttestl %edx, %edx',
+      '\tjle .L9',
+      '\t.loc 1 8 10',
+      '\tsalq $2, %rdx',
+      '\tjmp memcpy@PLT',
+      '.L9:',
+      '\tret',
+      '_Z18copy_fixed_stride8PfPKfi:',
+      '.L10:',
+      '\t.loc 1 13 10',
+      '\tmovss (%rsi), %xmm0',
+      '\t.loc 1 12 21',
+      '\taddq $4, %rdi',
+      '\taddq $32, %rsi',
+      '\t.loc 1 13 10',
+      '\tmovss %xmm0, -4(%rdi)',
+      '\t.loc 1 12 21',
+      '\tcmpq %rax, %rdi',
+      '\tjne .L10',
+      '\tret'
+    ].join('\n');
+
+    const parsedDual = parseDwarfAsm(gccDualAsm, ['stride.cpp']);
+    const dummyBuild = { compiler: 'g++ -O3 (precise)', vecByLine: new Map(), parsedAsm: parsedDual };
+
+    const postParam = matchGccLoopPost(lParam, dummyBuild);
+    assert.equal(postParam.vecCode, 'IDIOMS:memcpy (conditional)');
+    assert.equal(postParam.isLibcCopyIdiom, false);
+    assert.equal(postParam.isConditionalLibcIdiom, true);
+    assert.equal(postParam.idiomFastPath, 'memcpy');
+    assert.ok(postParam.guardBranches >= 1, `Expected guardBranches >= 1, got ${postParam.guardBranches}`);
+    assert.ok(postParam.versionedLoop && postParam.versionedLoop.dualLoop, 'Expected non-null dualLoop versionedLoop');
+    assert.equal(postParam.versionedLoop.conditionalIdiom, 'memcpy');
+    assert.equal(postParam.versionedLoop.guardCondition, 'stride==1');
+    assert.equal(postParam.versionedLoop.fallbackPath, 'scalar-strided-loop');
+    assert.equal(postParam.versionedLoop.estimateScope, 'fast-path-only');
+    assert.equal(postParam.cacheUtil, null, 'Loop-wide cacheUtil must not be stamped as 1.0 under symbolic stride');
+    assert.equal(postParam.fastPathCacheUtil, 1.0);
+    assert.equal(postParam.cacheUtilScope, 'fast-path-only');
+    assert.equal(postParam.strideElems, null);
+    assert.equal(postParam.bottleneck.primary, 'runtime-stride');
+
+    const paramHints = computeFixHints({ pre: lParam.preCompile, post: postParam, targetKind: 'cpu' });
+    assert.ok(paramHints.some(h => h.id === 'cpu-conditional-idiom-fallback'), 'Expected conditional idiom fallback hint');
+
+    // Control 1: unconditional single-path memcpy must keep existing crisp summary
+    const postUnit = matchGccLoopPost(lUnit, dummyBuild);
+    assert.equal(postUnit.vecCode, 'IDIOMS:memcpy');
+    assert.equal(postUnit.isLibcCopyIdiom, true);
+    assert.equal(postUnit.isConditionalLibcIdiom, false);
+    assert.equal(postUnit.cacheUtil, 1.0);
+    assert.equal(postUnit.strideElems, 1);
+    assert.equal(postUnit.guardBranches, 0);
+    assert.equal(postUnit.versionedLoop, null);
+    assert.equal(computeFixHints({ pre: lUnit.preCompile, post: postUnit, targetKind: 'cpu' }).length, 0);
+
+    // Control 2: fixed stride 8 must remain non-idiom strided
+    const postFixed8 = matchGccLoopPost(lFixed8, dummyBuild);
+    assert.equal(postFixed8.isLibcCopyIdiom, false);
+    assert.equal(postFixed8.isConditionalLibcIdiom, false);
+    assert.equal(postFixed8.strideElems, 8);
+    assert.ok(postFixed8.cacheUtil < 0.5);
+    assert.equal(postFixed8.versionedLoop, null);
+
+    // 2) Real GCC compile verification (scored on dual-path only when installed GCC emits both memcpy + scalar loop)
+    if (hasGcc()) {
+      const realIr = analyzePost(strideCpp + '\n', { fileName: 'stride.cpp', profile: 'precise', compiler: 'gcc' });
+      const rParam = realIr.loops.find(l => l.fnName === 'copy_parametric').postCompile.precise;
+      const rUnit = realIr.loops.find(l => l.fnName === 'copy_unit').postCompile.precise;
+      const rFixed = realIr.loops.find(l => l.fnName === 'copy_fixed_stride8').postCompile.precise;
+
+      assert.equal(rFixed.strideElems, 8);
+      assert.equal(rFixed.isConditionalLibcIdiom, false);
+
+      const paramAsmText = (rParam.hotLoopAsm || []).join('\n');
+      const hasMemcpy = /\bmemcpy\b|\brep\s+movs/i.test(paramAsmText);
+      const hasScalarMove = /\bmovss\b|\bldr\b/i.test(paramAsmText);
+      if (hasMemcpy && hasScalarMove) {
+        assert.equal(rParam.vecCode, 'IDIOMS:memcpy (conditional)');
+        assert.equal(rParam.isConditionalLibcIdiom, true);
+        assert.equal(rParam.isLibcCopyIdiom, false);
+        assert.ok(rParam.guardBranches >= 1);
+        assert.ok(rParam.versionedLoop && rParam.versionedLoop.dualLoop);
+        assert.equal(rParam.versionedLoop.guardCondition, 'stride==1');
+        assert.equal(rParam.cacheUtil, null);
+        assert.equal(rParam.fastPathCacheUtil, 1.0);
+      }
+      const unitAsmText = (rUnit.hotLoopAsm || []).join('\n');
+      if (/\bmemcpy\b|\brep\s+movs/i.test(unitAsmText) && !/\bmovss\b|\bldr\b/i.test(unitAsmText)) {
+        assert.equal(rUnit.vecCode, 'IDIOMS:memcpy');
+        assert.equal(rUnit.isLibcCopyIdiom, true);
+        assert.equal(rUnit.isConditionalLibcIdiom, false);
+        assert.equal(rUnit.cacheUtil, 1.0);
+        assert.equal(rUnit.versionedLoop, null);
+      }
+    }
+  });
 });

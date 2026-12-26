@@ -167,7 +167,14 @@ export function analyzeLoopDwarfAsm(parsedAsm, [lStart, lEnd], elemBytes = 4, { 
   const loopInsns = [];
   let firstIdx = -1;
   let firstVecIdx = -1;
-  const blockMap = new Map(); // blockId -> { insns, hasVec, scalarComputeMemCount }
+  const blockMap = new Map(); // blockId -> { insns, hasVec, hasIdiom, scalarComputeMemCount }
+  const isIdiomCallInsn = (txt) => (
+    /(?:^|\s)(?:call[ql]?|jmp|bl|b)\s+.*?\b(?:_?memcpy|__memcpy_chk|_?memmove|__memmove_chk)\b|\brep\s+movs[bwdq]\b/i.test(txt)
+      ? 'memcpy'
+      : (/(?:^|\s)(?:call[ql]?|jmp|bl|b)\s+.*?\b(?:_?memset|__memset_chk|_?bzero)\b|\brep\s+stos[bwdq]\b/i.test(txt)
+        ? 'memset'
+        : null)
+  );
 
   for (let i = 0; i < parsedAsm.instructions.length; i++) {
     const insn = parsedAsm.instructions[i];
@@ -176,15 +183,17 @@ export function analyzeLoopDwarfAsm(parsedAsm, [lStart, lEnd], elemBytes = 4, { 
       loopInsns.push(insn);
       const op = insn.text.split(/\s+/)[0].toLowerCase();
       const vec = isVectorInsn(insn.text, op);
+      const idiomKind = isIdiomCallInsn(insn.text);
       if (vec && firstVecIdx === -1) firstVecIdx = i;
       const bid = insn.blockId ?? 0;
       if (!blockMap.has(bid)) {
-        blockMap.set(bid, { insns: [], hasVec: false, scalarComputeMemCount: 0 });
+        blockMap.set(bid, { insns: [], hasVec: false, hasIdiom: false, scalarComputeMemCount: 0 });
       }
       const blk = blockMap.get(bid);
       blk.insns.push(insn);
       if (vec) blk.hasVec = true;
-      else if (isScalarComputeOrMemInsn(insn.text, op)) blk.scalarComputeMemCount++;
+      if (idiomKind) blk.hasIdiom = true;
+      if (!vec && !idiomKind && isScalarComputeOrMemInsn(insn.text, op)) blk.scalarComputeMemCount++;
     }
   }
 
@@ -226,16 +235,18 @@ export function analyzeLoopDwarfAsm(parsedAsm, [lStart, lEnd], elemBytes = 4, { 
   let memOps = 0;
   let depChain = 0;
   let detectedIdiom = null;
+  let firstIdiomLoopIdx = -1;
 
-  for (const insn of loopInsns) {
+  for (let li = 0; li < loopInsns.length; li++) {
+    const insn = loopInsns[li];
     const txt = insn.text;
     const op = txt.split(/\s+/)[0].toLowerCase();
 
     if (!detectedIdiom) {
-      if (/(?:^|\s)(?:call[ql]?|jmp|bl|b)\s+.*?\b(?:_?memcpy|__memcpy_chk|_?memmove|__memmove_chk)\b|\brep\s+movs[bwdq]\b/i.test(txt)) {
-        detectedIdiom = 'memcpy';
-      } else if (/(?:^|\s)(?:call[ql]?|jmp|bl|b)\s+.*?\b(?:_?memset|__memset_chk|_?bzero)\b|\brep\s+stos[bwdq]\b/i.test(txt)) {
-        detectedIdiom = 'memset';
+      const idiomKind = isIdiomCallInsn(txt);
+      if (idiomKind) {
+        detectedIdiom = idiomKind;
+        firstIdiomLoopIdx = li;
       }
     }
 
@@ -294,25 +305,65 @@ export function analyzeLoopDwarfAsm(parsedAsm, [lStart, lEnd], elemBytes = 4, { 
   const memBytes = Math.max(elemBytes, memOps * (observedLanes * elemBytes));
   const arithIntensity = Number((totalFlops / Math.max(1, memBytes)).toFixed(3));
 
-  // Detect dual-loop compiler versioning ("fake vectorization" with scalar fallback block)
+  // Detect dual-loop compiler versioning ("fake vectorization" OR conditional memcpy/memset + scalar fallback)
   let hasVecBlock = false;
+  let hasIdiomBlock = false;
   let hasScalarFallbackBlock = false;
   for (const blk of blockMap.values()) {
     if (blk.hasVec) hasVecBlock = true;
-    else if (blk.insns.length >= 3 && blk.scalarComputeMemCount >= 2) hasScalarFallbackBlock = true;
+    if (blk.hasIdiom) hasIdiomBlock = true;
+    if (!blk.hasVec && !blk.hasIdiom && blk.insns.length >= 3 && blk.scalarComputeMemCount >= 2) {
+      hasScalarFallbackBlock = true;
+    }
   }
-  const versionedLoop = (
-    observedLanes > 1 &&
-    hasVecBlock &&
-    hasScalarFallbackBlock &&
-    (guardBranches >= 1 || !restrict || (minVectorTripCount !== null && minVectorTripCount >= observedLanes * 2))
-  )
+
+  let hasStrideOneGuard = false;
+  let idiomGuardBranches = 0;
+  if (libcCopyIdiom && hasIdiomBlock && hasScalarFallbackBlock) {
+    const scanStart = Math.max(0, firstIdx - 8);
+    const idiomAbsIdx = firstIdiomLoopIdx !== -1 ? parsedAsm.instructions.indexOf(loopInsns[firstIdiomLoopIdx]) : firstIdx;
+    const scanEnd = Math.max(idiomAbsIdx, firstIdx + Math.min(loopInsns.length, 16));
+    for (let i = scanStart; i < scanEnd && i < parsedAsm.instructions.length; i++) {
+      const txt = parsedAsm.instructions[i].text;
+      if (
+        /^\s*cmp[lq]?\s+\$1\s*,/i.test(txt) ||
+        /^\s*cmp\s+[wx]\d+\s*,\s*#1\b/i.test(txt) ||
+        /^\s*cmp\s+(?:dword|qword)?[^,]+,\s*1\b/i.test(txt)
+      ) {
+        hasStrideOneGuard = true;
+      }
+      if (/^\s*(?:je|jne|jz|jnz|ja|jae|jb|jbe|b\.eq|b\.ne|cbz|cbnz)\b/i.test(txt)) {
+        idiomGuardBranches++;
+      }
+    }
+    if (idiomGuardBranches === 0) idiomGuardBranches = 1;
+    guardBranches = Math.max(guardBranches, idiomGuardBranches);
+  }
+
+  const hasConditionalIdiom = Boolean(libcCopyIdiom && hasIdiomBlock && hasScalarFallbackBlock);
+
+  const versionedLoop = hasConditionalIdiom
     ? {
       dualLoop: true,
-      minVectorTripCount: minVectorTripCount || observedLanes,
+      conditionalIdiom: libcCopyIdiom,
+      fastPath: `IDIOMS:${libcCopyIdiom}`,
+      fallbackPath: 'scalar-loop',
+      guardCondition: hasStrideOneGuard ? 'stride==1' : 'runtime-guard',
+      minVectorTripCount: minVectorTripCount || null,
       aliasGuarded: guardBranches >= 2
     }
-    : null;
+    : (
+      observedLanes > 1 &&
+      hasVecBlock &&
+      hasScalarFallbackBlock &&
+      (guardBranches >= 1 || !restrict || (minVectorTripCount !== null && minVectorTripCount >= observedLanes * 2))
+    )
+      ? {
+        dualLoop: true,
+        minVectorTripCount: minVectorTripCount || observedLanes,
+        aliasGuarded: guardBranches >= 2
+      }
+      : null;
 
   const asmLines = loopInsns.slice(0, 40).map(x => ({ srcLine: x.srcLine, text: x.text }));
   return {
@@ -327,6 +378,8 @@ export function analyzeLoopDwarfAsm(parsedAsm, [lStart, lEnd], elemBytes = 4, { 
     arithIntensity,
     versionedLoop,
     libcCopyIdiom,
+    hasConditionalIdiom,
+    hasScalarFallbackBlock,
     hotLoopAsm: asmLines.map(x => x.text),
     asmLines
   };

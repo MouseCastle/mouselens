@@ -151,6 +151,22 @@ export function computeFixHints({ pre, post, targetKind = 'cpu', overlay = null 
     return hints;
   }
 
+  const guards = post?.guardBranches ?? 0;
+  const vl = post?.versionedLoop;
+  const warnConditionalIdiomFallback = Boolean(vl && vl.dualLoop && vl.conditionalIdiom);
+  if (warnConditionalIdiomFallback) {
+    const cond = vl.guardCondition || 'runtime-guard';
+    const fb = vl.fallbackPath || 'scalar-loop';
+    hints.push(makeHint('GUARD_ALIAS', {
+      labelPrefix: 'Hint [runtime-fallback]',
+      id: 'cpu-conditional-idiom-fallback',
+      severity: 'info',
+      title: `Conditional ${vl.fastPath || `IDIOMS:${vl.conditionalIdiom}`} (${cond}) with ${fb} fallback`,
+      short: `Compiler emitted ${vl.fastPath || vl.conditionalIdiom} only for ${cond}; other runtime strides execute the ${fb} (100% cacheUtil applies to fast-path only).`,
+      editKind: null
+    }));
+  }
+
   // Suppress layout-mutating / vectorization nags on pure data-copy / frame-archiving loops unless proven >=15% critical
   if (isQuietDataCopy) return hints;
 
@@ -167,10 +183,8 @@ export function computeFixHints({ pre, post, targetKind = 'cpu', overlay = null 
     }));
   }
 
-  const guards = post?.guardBranches ?? 0;
-  const vl = post?.versionedLoop;
   const warnVersionedFallback = Boolean(
-    post?.lanes > 1 && vl && vl.dualLoop && (
+    !warnConditionalIdiomFallback && post?.lanes > 1 && vl && vl.dualLoop && (
       pre?.restrict === false ||
       (vl.minVectorTripCount || 0) >= post.lanes * 2 ||
       vl.aliasGuarded
