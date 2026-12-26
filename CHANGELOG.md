@@ -4,6 +4,11 @@ All notable changes to `mouselens` are documented here.
 Package versions (`package.json` & `packages/vscode/package.json`) follow Lockstep SemVer (`0.MINOR.PATCH` pre-1.0).
 `IR_SCHEMA_VERSION` (`packages/core/ir.mjs`) is bumped independently only when the IR schema contract changes.
 
+## [0.8.4] - 2026-12-26
+- **Unified Parametric-Stride Scoping Across Versioned SIMD Paths in GCC & Clang (`dwarf-asm.mjs`, `gcc.mjs`, `clang.mjs`)**:
+  - **Dual-Loop Stride-1 Guard Detection (`dwarf-asm.mjs`)**: Extended stride-1 guard scanning (`cmpl $1` / `cmp ..., #1`) beyond conditional copy idioms to dual-loop versioned SIMD paths (`hasDualVec`), exposing `hasStrideOneGuard` when compilers emit runtime `stride==1` + alias checks in front of vectorized fast paths.
+  - **Consistent Scoped Estimates (`gcc.mjs`, `clang.mjs`)**: Unified `parametric-stride` estimate scoping across both conditional `memcpy` idioms and conditional/versioned SIMD loops (`VEC` + scalar strided fallback, e.g. `void dyn(float* y, const float* x, int n, int s)` without `__restrict`). Reports loop-wide `strideElems: null`, `stepBytes: null`, `cacheUtil: null`, `bottleneck.primary: "runtime-stride"`, `cacheUtilScope: "fast-path-only"` (or `"undetermined"` on scalar-only paths), and `fastPathCacheUtil: 1.0`, while enriching `versionedLoop` with `guardCondition`, `fastPath`, `fallbackPath`, `fastPathStrideElems`, `fastPathCacheUtil`, and `estimateScope`. Contiguous, fixed-stride, and unconditional `memcpy` controls remain unchanged.
+
 ## [0.8.3] - 2026-12-26
 - **Conditional GCC `memcpy` + Scalar Fallback Recognition & Scoped Estimates (`dwarf-asm.mjs`, `gcc.mjs`, `fixes.mjs`)**:
   - **Multi-Path Idiom Detection (`dwarf-asm.mjs`)**: Tracked per-block libc copy idioms (`hasIdiom`) alongside scalar fallback loop blocks (`hasScalarFallbackBlock`) and stride-1 equality guards (`cmpl $1` / `cmp ..., #1` + `je/jne`/`b.eq/b.ne`), populating `hasConditionalIdiom`, `guardBranches >= 1`, and `versionedLoop: { dualLoop: true, conditionalIdiom, fastPath, fallbackPath, guardCondition }` whenever a compiled loop emits both a `memcpy`/`memset` fast-path and a scalar fallback loop.
