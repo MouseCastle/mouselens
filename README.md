@@ -2,36 +2,29 @@
 
 **See how your code maps to hardware.**
 
-MouseLens brings compiler and performance insights directly into your editor (VS Code / Cursor) and CLI. Inspect how C/C++, CUDA, and Python code relates to CPU SIMD lanes, cache lines, GPU warps, shared-memory banks, and runtime hot paths—without leaving your source file.
-
-Compare source-level expectations (`PRE`) against compiler output (`POST`: MSVC, Clang, GCC, CUDA `nvcc`), overlay real runtime profiling evidence (`.mouselens/overlay.json`), and track Before/After baseline deltas as you edit.
+MouseLens shows compiler output and profiling data alongside C++, CUDA, and Python code in VS Code or Cursor. You can also inspect examples from the CLI.
 
 <p align="center">
   <img src="./assets/mouselens-demo.gif" alt="MouseLens inline SIMD badges, CUDA shared-memory padding Quick Fix, What-If stride and dynamic SMEM toggles, and Python Kineto runtime overlay in VS Code" width="100%">
 </p>
 
-> **What to look for in the demo:**
-> 1. **C++17** — Inspecting prebuilt CMake artifacts, interchanging a column-strided 2D loop to unit-stride AVX2 (`1× → 8×` SIMD width, `13% → 100%` estimated cache-line utilization, `Git HEAD` baseline ghost markers) while respecting `// mouselens: intentional` annotations.
-> 2. **CUDA FP16** — Padding a 2D shared-memory tile (`[32][32] → [32][33]`) via Quick Fix (`Ctrl+.`) and toggling What-If stride (`s=8`) and dynamic shared memory (`64KB`) to inspect occupancy shifts (`100% → 17%`).
-> 3. **Python / PyTorch** — Surfacing hidden `.contiguous()` copies and `.item()` stream synchronizations from an imported Kineto trace.
+Watch how changing the loop order affects SIMD width and estimated cache-line utilization. The demo also shows a CUDA shared-memory layout change and a PyTorch profiling trace.
 
 ---
 
 ## Why Compare Source Expectations with Compiler Output?
 
-Two loops can look almost identical in source code and still compile very differently.
+Both loops in [this example](./examples/kernels.cpp) add two arrays. The difference is in the declarations of `add_contiguous` and `add_aliased`. Only the first gives the compiler a `__restrict` guarantee.
 
-In [`examples/kernels.cpp`](./examples/kernels.cpp), `add_contiguous` and `add_aliased` run the exact same loop body (`out[i] = a[i] + b[i]`). The only difference is `__restrict` on the pointer parameters.
+If both functions contain vector instructions, will both take the vectorized path?
 
-When compiled with Clang, both emit 8-wide SIMD instructions (`VEC 8x`). Without `__restrict`, however, the compiler also generates a runtime alias check and a scalar fallback path (`dualLoop`, `aliasGuarded: true`). Meanwhile, `sum_fp_reduction` looks unit-stride in source (`PRE`), yet under strict floating-point semantics (`precise`) the compiler leaves it scalar (`NOVEC:fp-reduction 1x`) until relaxed (`fast`: `VEC 8x`).
+Without that guarantee, the compiler may emit a runtime check for overlapping memory accesses and keep a scalar fallback. The generated instructions tell us which paths exist. To determine which path a particular run took, we need runtime evidence that distinguishes those paths.
 
-MouseLens surfaces those three evidence layers side by side so you know what is estimated, what the compiler actually emitted, and what requires runtime measurement:
-
-| Layer | Source | What it tells you |
-| :--- | :--- | :--- |
-| **PRE** | Static source AST (`examples/kernels.cpp`) | Expected access shape (`unit`, `strided`, `parametric-stride`), loop role (`compute` / `data-copy`), shared-memory tile geometry |
-| **POST** | Compiler output (MSVC, Clang, GCC, CUDA `nvcc`, or prebuilt `.o`/`.cu.o`) | Emitted SIMD width, vectorization remarks, `memcpy` idioms, versioned-loop guards, PTX registers and spills |
-| **Runtime** | Imported profiler overlay (`.mouselens/overlay.json`) | Measured hot paths, hardware cache/sector misses, warp divergence, and launch geometry from `ncu`, `perf`, Kineto, `py-spy`, Scalene, or `mousetrap` |
+| Layer | Source | What you can inspect |
+| --- | --- | --- |
+| PRE | Source code | Expected access patterns |
+| POST | Compiler output | Emitted SIMD instructions and runtime checks |
+| Runtime | Imported profiler data | Hot paths and counters captured by the profiler |
 
 ---
 
@@ -115,6 +108,8 @@ Runs 67 tests covering PRE AST parsing, affine stride, conditional `memcpy` and 
 - [**Analysis Details, Adapters & Architecture (`docs/analysis-details.md`)**](./docs/analysis-details.md) — Compiler adapters, DWARF loop-versioning detection, conditional `memcpy` and parametric-stride scoping, PTX provenance, `.cuh` `__device__` projection, CMake `.o`/`.cu.o` fast-path, profiler input formats, repository layout, and VS Code settings reference.
 - [**VS Code Extension README (`packages/vscode/README.md`)**](./packages/vscode/README.md) — Marketplace-focused feature summary, shortcuts, and settings.
 - [**Changelog (`CHANGELOG.md`)**](./CHANGELOG.md) — Version-by-version changes (`v0.8.4` and earlier).
+
+**Floating-point reductions.** In the bundled `sum_fp_reduction` example (`examples/kernels.cpp`), changing floating-point rules can change the compiler’s vectorization decision—for example, Clang 18 leaves it scalar under `precise` (`NOVEC:fp-reduction 1x`) and vectorizes it under `fast` (`VEC 8x`). Relaxing those rules can also change numerical results. Check the required precision before comparing performance.
 
 ---
 
