@@ -318,11 +318,19 @@ export function analyzeLoopDwarfAsm(parsedAsm, [lStart, lEnd], elemBytes = 4, { 
   }
 
   let hasStrideOneGuard = false;
+  const hasDualVec = Boolean(
+    observedLanes > 1 &&
+    hasVecBlock &&
+    hasScalarFallbackBlock &&
+    (guardBranches >= 1 || !restrict || (minVectorTripCount !== null && minVectorTripCount >= observedLanes * 2))
+  );
   let idiomGuardBranches = 0;
-  if (libcCopyIdiom && hasIdiomBlock && hasScalarFallbackBlock) {
-    const scanStart = Math.max(0, firstIdx - 8);
-    const idiomAbsIdx = firstIdiomLoopIdx !== -1 ? parsedAsm.instructions.indexOf(loopInsns[firstIdiomLoopIdx]) : firstIdx;
-    const scanEnd = Math.max(idiomAbsIdx, firstIdx + Math.min(loopInsns.length, 16));
+  if ((libcCopyIdiom && hasIdiomBlock && hasScalarFallbackBlock) || hasDualVec) {
+    const scanStart = Math.max(0, firstIdx - 12);
+    const anchorAbsIdx = firstIdiomLoopIdx !== -1
+      ? parsedAsm.instructions.indexOf(loopInsns[firstIdiomLoopIdx])
+      : (firstVecIdx !== -1 ? firstVecIdx : firstIdx);
+    const scanEnd = Math.max(anchorAbsIdx, firstIdx + Math.min(loopInsns.length, 16));
     for (let i = scanStart; i < scanEnd && i < parsedAsm.instructions.length; i++) {
       const txt = parsedAsm.instructions[i].text;
       if (
@@ -336,8 +344,12 @@ export function analyzeLoopDwarfAsm(parsedAsm, [lStart, lEnd], elemBytes = 4, { 
         idiomGuardBranches++;
       }
     }
-    if (idiomGuardBranches === 0) idiomGuardBranches = 1;
-    guardBranches = Math.max(guardBranches, idiomGuardBranches);
+    if (libcCopyIdiom && hasIdiomBlock && hasScalarFallbackBlock) {
+      if (idiomGuardBranches === 0) idiomGuardBranches = 1;
+      guardBranches = Math.max(guardBranches, idiomGuardBranches);
+    } else if (hasStrideOneGuard) {
+      guardBranches = Math.max(guardBranches, 1);
+    }
   }
 
   const hasConditionalIdiom = Boolean(libcCopyIdiom && hasIdiomBlock && hasScalarFallbackBlock);
@@ -352,16 +364,12 @@ export function analyzeLoopDwarfAsm(parsedAsm, [lStart, lEnd], elemBytes = 4, { 
       minVectorTripCount: minVectorTripCount || null,
       aliasGuarded: guardBranches >= 2
     }
-    : (
-      observedLanes > 1 &&
-      hasVecBlock &&
-      hasScalarFallbackBlock &&
-      (guardBranches >= 1 || !restrict || (minVectorTripCount !== null && minVectorTripCount >= observedLanes * 2))
-    )
+    : hasDualVec
       ? {
         dualLoop: true,
         minVectorTripCount: minVectorTripCount || observedLanes,
-        aliasGuarded: guardBranches >= 2
+        aliasGuarded: guardBranches >= 2,
+        ...(hasStrideOneGuard ? { guardCondition: 'stride==1' } : {})
       }
       : null;
 
@@ -380,6 +388,7 @@ export function analyzeLoopDwarfAsm(parsedAsm, [lStart, lEnd], elemBytes = 4, { 
     libcCopyIdiom,
     hasConditionalIdiom,
     hasScalarFallbackBlock,
+    hasStrideOneGuard,
     hotLoopAsm: asmLines.map(x => x.text),
     asmLines
   };

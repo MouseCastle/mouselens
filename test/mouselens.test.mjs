@@ -3031,4 +3031,131 @@ describe('mouselens v0.8.0 · Compute-Loop Prioritization, Calm Retention-Copy, 
       }
     }
   });
+
+  it('ML-02: scopes parametric-stride estimates on non-restrict conditional SIMD loops and keeps contiguous/fixed-stride/memcpy controls intact', () => {
+    const ml02Cpp = [
+      'void dyn(float* y, const float* x, int n, int s) {',
+      '  for (int i = 0; i < n; ++i) {',
+      '    y[i] = x[i * s];',
+      '  }',
+      '}',
+      'void contig_double(double* __restrict y, const double* __restrict x, int n) {',
+      '  for (int i = 0; i < n; ++i) {',
+      '    y[i] = x[i] * 2.0 + 1.0;',
+      '  }',
+      '}'
+    ].join('\n');
+
+    const pre = analyzePre(ml02Cpp, { fileName: 'nr.cpp' });
+    const lDyn = pre.loops.find(l => l.fnName === 'dyn');
+    const lContig = pre.loops.find(l => l.fnName === 'contig_double');
+    assert.equal(lDyn.preCompile.runtimeStrideKind, 'parametric-stride');
+    assert.equal(lDyn.preCompile.restrict, false);
+    assert.equal(lContig.preCompile.runtimeStrideKind, 'unit');
+
+    // 1) Synthetic GCC/Clang DWARF assembly with stride==1 + alias guard -> AVX2 VEC fast-path + scalar strided fallback
+    const dualVecAsm = [
+      '\t.file 1 "nr.cpp"',
+      '_Z3dynPfPKfii:',
+      '.LFB0:',
+      '\t.loc 1 2 21',
+      '\ttestl %edx, %edx',
+      '\tjle .L23',
+      '\tcmpl $1, %ecx',
+      '\tjne .L25',
+      '\tcmpq $24, %r8',
+      '\tjbe .L6',
+      '.L8:',
+      '\t.loc 1 3 10',
+      '\tvmovups (%rsi,%rax), %ymm0',
+      '\tvmovups %ymm0, (%rdi,%rax)',
+      '\taddq $32, %rax',
+      '\tcmpq %rcx, %rax',
+      '\tjne .L8',
+      '.L4:',
+      '\t.loc 1 3 10',
+      '\tvmovss (%rsi), %xmm0',
+      '\t.loc 1 2 21',
+      '\taddq $4, %rdi',
+      '\taddq %rcx, %rsi',
+      '\t.loc 1 3 10',
+      '\tvmovss %xmm0, -4(%rdi)',
+      '\t.loc 1 2 21',
+      '\tcmpq %rax, %rdi',
+      '\tjne .L4',
+      '.L23:',
+      '\tret'
+    ].join('\n');
+
+    const parsedDualVec = parseDwarfAsm(dualVecAsm, ['nr.cpp']);
+    const gccVecBuild = {
+      compiler: 'g++ -O3 (precise)',
+      vecByLine: new Map([[2, { code: 'VEC', reason: null, lanes: 8, vecBytes: 32 }]]),
+      parsedAsm: parsedDualVec
+    };
+    const clangVecBuild = {
+      compiler: 'clang++ -O2 (precise)',
+      vecByLine: new Map([[2, { code: 'VEC', reason: null, lanes: 8, interleave: 1 }]]),
+      parsedAsm: parsedDualVec
+    };
+
+    for (const [label, post] of [
+      ['gcc', matchGccLoopPost(lDyn, gccVecBuild)],
+      ['clang', matchClangLoopPost(lDyn, clangVecBuild)]
+    ]) {
+      assert.equal(post.vecCode, 'VEC', `${label}: vecCode must stay VEC`);
+      assert.equal(post.strideElems, null, `${label}: parametric loop-wide strideElems must be null`);
+      assert.equal(post.stepBytes, null, `${label}: parametric loop-wide stepBytes must be null`);
+      assert.equal(post.cacheUtil, null, `${label}: parametric loop-wide cacheUtil must be null`);
+      assert.equal(post.cacheUtilScope, 'fast-path-only', `${label}: cacheUtilScope must be fast-path-only`);
+      assert.equal(post.fastPathCacheUtil, 1.0, `${label}: fastPathCacheUtil must be 1.0`);
+      assert.equal(post.bottleneck.primary, 'runtime-stride', `${label}: primary bottleneck must be runtime-stride`);
+      assert.ok(post.versionedLoop && post.versionedLoop.dualLoop, `${label}: expected dualLoop versionedLoop`);
+      assert.equal(post.versionedLoop.fastPath, 'VEC');
+      assert.equal(post.versionedLoop.fallbackPath, 'scalar-strided-loop');
+      assert.equal(post.versionedLoop.guardCondition, 'stride==1 && no-alias');
+      assert.equal(post.versionedLoop.estimateScope, 'fast-path-only');
+    }
+
+    // 2) Parametric-stride scalar-only loop (no confirmed unit fast-path) -> cacheUtilScope = 'undetermined'
+    const scalarOnlyPost = matchGccLoopPost(lDyn, {
+      compiler: 'g++ -O3 (precise)',
+      vecByLine: new Map([[2, { code: 'NOVEC', reason: 'cost-model', lanes: 1, vecBytes: 0 }]]),
+      parsedAsm: null
+    });
+    assert.equal(scalarOnlyPost.strideElems, null);
+    assert.equal(scalarOnlyPost.cacheUtil, null);
+    assert.equal(scalarOnlyPost.cacheUtilScope, 'undetermined');
+    assert.equal(scalarOnlyPost.fastPathCacheUtil, null);
+
+    // 3) Control: contiguous unit-stride double VEC keeps loop-wide strideElems=1 and cacheUtil=1
+    const contigPost = matchGccLoopPost(lContig, {
+      compiler: 'g++ -O3 (precise)',
+      vecByLine: new Map([[7, { code: 'VEC', reason: null, lanes: 4, vecBytes: 32 }]]),
+      parsedAsm: null
+    });
+    assert.equal(contigPost.vecCode, 'VEC');
+    assert.equal(contigPost.strideElems, 1);
+    assert.equal(contigPost.cacheUtil, 1.0);
+    assert.equal(contigPost.cacheUtilScope, 'loop');
+
+    // 4) Real GCC compile verification on non-restrict dyn() (scored when GCC emits multi-path VEC/idiom)
+    if (hasGcc()) {
+      const realIr = analyzePost(ml02Cpp + '\n', { fileName: 'nr.cpp', profile: 'precise', compiler: 'gcc' });
+      const rDyn = realIr.loops.find(l => l.fnName === 'dyn').postCompile.precise;
+      const rContig = realIr.loops.find(l => l.fnName === 'contig_double').postCompile.precise;
+
+      assert.equal(rDyn.strideElems, null);
+      assert.equal(rDyn.cacheUtil, null);
+      assert.ok(rDyn.cacheUtilScope === 'fast-path-only' || rDyn.cacheUtilScope === 'undetermined');
+      if (rDyn.versionedLoop && rDyn.versionedLoop.dualLoop) {
+        assert.equal(rDyn.cacheUtilScope, 'fast-path-only');
+        assert.equal(rDyn.fastPathCacheUtil, 1.0);
+        assert.equal(rDyn.versionedLoop.estimateScope, 'fast-path-only');
+      }
+      assert.equal(rContig.strideElems, 1);
+      assert.equal(rContig.cacheUtil, 1.0);
+      assert.equal(rContig.cacheUtilScope, 'loop');
+    }
+  });
 });

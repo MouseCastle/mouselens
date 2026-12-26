@@ -204,24 +204,85 @@ export function matchClangLoopPost(loopEntry, buildResult) {
     restrict: loopEntry.preCompile?.restrict !== false
   });
 
-  const isLibcCopyIdiom = Boolean(loopAsm?.libcCopyIdiom);
-  const lanes = isLibcCopyIdiom ? 1 : (vec ? vec.lanes : (loopAsm ? loopAsm.observedLanes : 1));
+  const hasSymbolicStride = loopEntry.preCompile?.runtimeStrideKind === 'parametric-stride';
+  const hasConditionalIdiom = Boolean(loopAsm?.libcCopyIdiom && loopAsm?.hasConditionalIdiom);
+  const isUnconditionalIdiom = Boolean(loopAsm?.libcCopyIdiom) && !hasConditionalIdiom;
+  const lanes = (isUnconditionalIdiom || hasConditionalIdiom)
+    ? 1
+    : (vec ? vec.lanes : (loopAsm ? loopAsm.observedLanes : 1));
   const unroll = vec ? vec.interleave : 1;
   const regBits = loopAsm ? Math.max(loopAsm.regBits, lanes * elemBytes * 8) : Math.max(32, lanes * elemBytes * 8);
-  const vecCode = isLibcCopyIdiom ? `IDIOMS:${loopAsm.libcCopyIdiom}` : (vec ? vec.code : 'NONE');
-  const vecReason = isLibcCopyIdiom ? null : (vec ? vec.reason : null);
-  const effCacheUtil = isLibcCopyIdiom ? 1.0 : cacheUtil;
+  const vecCode = isUnconditionalIdiom
+    ? `IDIOMS:${loopAsm.libcCopyIdiom}`
+    : (hasConditionalIdiom
+      ? `IDIOMS:${loopAsm.libcCopyIdiom} (conditional)`
+      : (vec ? vec.code : 'NONE'));
+  const hasConditionalVec = Boolean(
+    hasSymbolicStride && !isUnconditionalIdiom && !hasConditionalIdiom &&
+    (vecCode === 'VEC' || lanes > 1 || loopAsm?.versionedLoop?.dualLoop)
+  );
+  const isScopedRuntimeStride = Boolean(hasSymbolicStride && !isUnconditionalIdiom);
+  const vecReason = isUnconditionalIdiom
+    ? null
+    : (hasConditionalIdiom
+      ? (hasSymbolicStride ? 'conditional-idiom:stride==1-fastpath+scalar-strided-fallback' : 'conditional-idiom:fastpath+scalar-fallback')
+      : (vec ? vec.reason : null));
+  const effCacheUtil = isUnconditionalIdiom
+    ? 1.0
+    : (isScopedRuntimeStride ? null : cacheUtil);
+  const effStrideElems = isUnconditionalIdiom
+    ? 1
+    : (isScopedRuntimeStride ? null : strideElems);
+  const effStepBytes = isUnconditionalIdiom
+    ? elemBytes
+    : (isScopedRuntimeStride ? null : stepBytes);
+  const hasFastPathEstimate = hasConditionalIdiom || hasConditionalVec;
+  const cacheUtilScope = hasFastPathEstimate
+    ? 'fast-path-only'
+    : (isScopedRuntimeStride ? 'undetermined' : 'loop');
+  const fastPathCacheUtil = hasFastPathEstimate ? 1.0 : null;
 
   const stackSpills = loopAsm ? loopAsm.stackSpills : 0;
   const gatherScatterOps = loopAsm ? loopAsm.gatherScatterOps : 0;
-  const guardBranches = loopAsm ? loopAsm.guardBranches : 0;
+  const guardBranches = (hasConditionalIdiom || (hasConditionalVec && loopAsm?.hasStrideOneGuard))
+    ? Math.max(1, loopAsm?.guardBranches || 0)
+    : (loopAsm ? loopAsm.guardBranches : 0);
   const depChain = loopAsm ? loopAsm.depChain : 0;
   const arithIntensity = loopAsm ? loopAsm.arithIntensity : 0;
 
+  const aliasCond = Boolean(loopAsm?.versionedLoop?.aliasGuarded || loopEntry.preCompile?.restrict === false);
+  const vecGuardCondition = loopAsm?.hasStrideOneGuard
+    ? (aliasCond ? 'stride==1 && no-alias' : 'stride==1')
+    : (aliasCond ? 'runtime-stride && no-alias' : 'runtime-guard');
+
+  const versionedLoop = isUnconditionalIdiom
+    ? null
+    : (hasConditionalIdiom
+      ? {
+        ...(loopAsm.versionedLoop || { dualLoop: true, conditionalIdiom: loopAsm.libcCopyIdiom }),
+        fallbackPath: hasSymbolicStride ? 'scalar-strided-loop' : (loopAsm.versionedLoop?.fallbackPath || 'scalar-loop'),
+        fastPathStrideElems: 1,
+        fastPathCacheUtil: 1.0,
+        estimateScope: 'fast-path-only'
+      }
+      : (hasConditionalVec && loopAsm?.versionedLoop
+        ? {
+          ...loopAsm.versionedLoop,
+          fastPath: vecCode === 'VEC' ? 'VEC' : `${lanes}x-simd`,
+          fallbackPath: 'scalar-strided-loop',
+          guardCondition: vecGuardCondition,
+          fastPathStrideElems: 1,
+          fastPathCacheUtil: 1.0,
+          estimateScope: 'fast-path-only'
+        }
+        : (loopAsm?.versionedLoop || null)));
+
   let primary = 'mem-bw';
-  if (isLibcCopyIdiom) primary = 'mem-bw';
+  if (isUnconditionalIdiom) primary = 'mem-bw';
+  else if (isScopedRuntimeStride) primary = 'runtime-stride';
+  else if (hasConditionalIdiom) primary = 'scalar-fallback';
   else if (gatherScatterOps >= 2 || (loopEntry.preCompile.layoutOrder === 'aos' && lanes > 1)) primary = 'gather-scatter';
-  else if (effCacheUtil < 0.5) primary = 'cache-waste';
+  else if (effCacheUtil !== null && effCacheUtil < 0.5) primary = 'cache-waste';
   else if (vecCode === 'NOVEC' && lanes === 1) primary = 'scalar-fallback';
   else if (depChain >= 2 && lanes === 1) primary = 'latency-chain';
   else if (stackSpills > 0) primary = 'reg-spill';
@@ -232,16 +293,20 @@ export function matchClangLoopPost(loopEntry, buildResult) {
     compiler: buildResult.compiler,
     vecCode,
     vecReason,
-    isLibcCopyIdiom,
+    isLibcCopyIdiom: isUnconditionalIdiom,
+    isConditionalLibcIdiom: hasConditionalIdiom,
+    idiomFastPath: (isUnconditionalIdiom || hasConditionalIdiom) ? loopAsm.libcCopyIdiom : null,
+    cacheUtilScope,
+    fastPathCacheUtil,
     regBits,
     lanes,
     unroll,
     elemsPerIter: lanes * unroll,
-    stepBytes: isLibcCopyIdiom ? elemBytes : stepBytes,
-    strideElems: isLibcCopyIdiom ? 1 : strideElems,
+    stepBytes: effStepBytes,
+    strideElems: effStrideElems,
     cacheUtil: effCacheUtil,
     guardBranches,
-    versionedLoop: isLibcCopyIdiom ? null : (loopAsm?.versionedLoop || null),
+    versionedLoop,
     hasFma: Boolean(loopAsm?.hasFma),
     hasBranchlessMask: Boolean(loopAsm?.hasBranchlessMask),
     hasHorizontalMerge: loopEntry.preCompile.shape === 'reduce' && lanes > 1,
