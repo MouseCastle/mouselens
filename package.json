@@ -3,7 +3,24 @@
   "version": "0.8.4",
   "private": true,
   "type": "module",
-  "description": "Code-to-hardware visual execution inspector: mechanical Pre-Compile (AST) vs Post-Compile (MSVC AVX2 / CUDA nvcc) micro-scope with 3-axis hardware peak baselines.",
+  "description": "Inline CPU and GPU performance visualization for C/C++, CUDA, and Python — compare source-level expectations (PRE) with compiler output (POST: MSVC, Clang, GCC, CUDA nvcc) and runtime profiler overlays.",
+  "keywords": [
+    "performance-analysis",
+    "performance-optimization",
+    "code-visualization",
+    "compiler-optimization",
+    "assembly",
+    "simd",
+    "vectorization",
+    "cuda",
+    "gpu-computing",
+    "cache-optimization",
+    "profiling",
+    "vscode-extension",
+    "cpp",
+    "python",
+    "pytorch"
+  ],
   "bin": {
     "mouselens": "./packages/cli/mouselens.mjs",
     "mlens": "./packages/cli/mouselens.mjs"

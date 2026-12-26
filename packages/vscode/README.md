@@ -1,6 +1,8 @@
-# mouselens for VS Code
+# MouseLens - CPU & GPU Performance Insights
 
-Inline compiler, profiler, and Before/After optimization lens for **C/C++**, **CUDA**, and **Python** right inside VS Code / Cursor.
+**See how your code maps to hardware.**
+
+Visualize SIMD vectorization, compiler optimizations, cache access, CUDA warps, shared-memory access, and runtime profiling for **C/C++**, **CUDA**, and **Python** directly inside VS Code / Cursor.
 
 ## Features
 - **0 ms PRE Inline Badges & Line-Level Phases**: Shows loop shape, stride, 2D/3D layout, AoS struct stride, CUDA shared-memory bank geometry, and subtle line-level role badges (`shared`, `index`, `copy`, `sync`, `branch`, `compute`, `load`, `reduce`).

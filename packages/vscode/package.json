@@ -1,7 +1,7 @@
 {
   "name": "mouselens-vscode",
-  "displayName": "mouselens",
-  "description": "Code-to-hardware visual execution inspector: mechanical PRE (AST) vs POST (MSVC AVX2 / CUDA nvcc) hover SVG & 3-axis baseline micro-scope.",
+  "displayName": "MouseLens - CPU & GPU Performance Insights",
+  "description": "Visualize SIMD vectorization, compiler optimizations, cache access, CUDA warps, and runtime profiling directly in your editor.",
   "version": "0.8.4",
   "publisher": "mousecastle",
   "license": "MIT",
@@ -17,13 +17,20 @@
     "Programming Languages"
   ],
   "keywords": [
-    "c",
-    "cpp",
-    "cuda",
+    "performance",
+    "optimization",
+    "compiler",
+    "assembly",
     "simd",
-    "avx2",
+    "vectorization",
+    "cuda",
     "gpu",
-    "profiler",
+    "profiling",
+    "memory",
+    "cache",
+    "cpp",
+    "python",
+    "pytorch",
     "visualization"
   ],
   "activationEvents": [

@@ -1,8 +1,8 @@
 # mouselens
 
-> **IDE Inline Compiler, Profiler & Optimization Lens** (VS Code / Cursor Extension + CLI) — inspect how C/C++, CUDA, and Python code maps to CPU SIMD lanes, cache lines, GPU warps, shared-memory banks, and runtime hotpaths right on your code lines.
+**See how your code maps to hardware.**
 
-`mouselens` brings **Compiler Explorer + Nsight/perf + Before/After Optimization Diff** directly into the editor without leaving your code. It contrasts what a loop **mechanically implies before compilation** (`PRE`, 0 ms) against what the compiler **actually emitted** (`POST`: MSVC, Clang, GCC, CUDA `nvcc`), overlays real runtime profiler data (`.mouselens/overlay.json`), and tracks **Before/After Baseline Deltas** (`⚡ Δ 1×→8× · regs 54→36 · spill 24B→0B` / `⚠ REGRESSION`).
+MouseLens brings compiler and performance insights directly into your editor (VS Code / Cursor) and CLI. Inspect how C/C++, CUDA, and Python workloads relate to CPU SIMD lanes, cache lines, GPU warps, shared-memory access, and runtime hot paths. Compare source-level expectations (`PRE`, 0 ms) with emitted compiler facts (`POST`: MSVC, Clang, GCC, CUDA `nvcc`), overlay measured runtime profiling evidence (`.mouselens/overlay.json`), and track **Before/After Baseline Deltas** (`⚡ Δ 1×→8× · regs 54→36 · spill 24B→0B` / `⚠ REGRESSION`).
 
 <p align="center">
   <img src="./assets/mouselens-demo.gif" alt="mouselens VS Code inline SIMD, CUDA bank-conflict Quick Fix, 0ms What-If toggles, and standalone Python Kineto lens walkthrough" width="100%">
