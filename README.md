@@ -91,11 +91,16 @@ code --install-extension dist/mouselens-vscode-0.8.4.vsix
   - Command Palette: **Import Profiler Report** (`mouselens.importReport`), **Cycle Phase Badges Mode** (`mouselens.togglePhaseBadges`), **Toggle CPU Compiler Profile**
 - **Settings**: `mouselens.compiler` (`auto|msvc|clang|gcc`), `mouselens.compileCommandsPath`, `mouselens.defaultCpuProfile`, `mouselens.cudaArch`, `mouselens.msvcPath`, `mouselens.clangPath`, `mouselens.gccPath`, `mouselens.nvccPath`, `mouselens.autoCompileOnSave`, `mouselens.phaseBadgesMode` (`activeLoopOnly|all|warningsOnly|off`), `mouselens.lensDensity` (`smart|all|cursorFunctionOnly`).
 
+## Scope & Intentional Limitations
+- **Static `PRE`/`POST` vs. runtime hardware truth**: Static compilation reveals emitted instructions, vector widths, register spills, and compiler loop-versioning guards, but cannot infer runtime branch frequencies, dynamic trip counts, or actual runtime stride distributions. Loops with unknown runtime strides or conditional fast-paths report scoped estimates (`strideElems: null`, `cacheUtil: null`, `fastPathCacheUtil` with explicit guard condition) until promoted by an imported hardware profiler overlay (`.mouselens/overlay.json`).
+- **Lightweight lens, not a full CFG emulator or profiler replacement**: `mouselens` intentionally avoids full assembly CFG reconstruction, general-purpose instruction interpretation, and duplicating dedicated hardware profilers (`ncu`, `perf`, Kineto) or `mousetrap` diagnosis workflows.
+- **Platform & toolchain test coverage**: GCC and Clang compilation paths are verified on Linux; live MSVC (`cl.exe`) and CUDA (`nvcc`/`ptxas`) compilation tests execute automatically when those toolchains are installed and are skipped otherwise.
+
 ## Companion Ecosystem
-- **mousepeek**: Code structure exploration (CLI/MCP)
-- **mousepad**: Offline live technical documentation & visualization
-- **mousetrap**: Cross-layer bottleneck diagnosis & optimization guardrail engine (CLI/MCP)
-- **mouselens**: IDE inline compiler, profiler & Before/After optimization lens (VS Code / Cursor)
+- [**mousepeek**](https://github.com/MouseCastle/mousepeek): Bounded 3-step code navigation, AST search & symbol-diff verification (CLI/MCP)
+- [**mousepad**](https://github.com/MouseCastle/mousepad): General-purpose knowledge authoring, incremental learning books & offline SVG/Canvas/HTML visualization
+- [**mousetrap**](https://github.com/MouseCastle/mousetrap): Cross-layer mechanical bottleneck diagnosis & optimization guardrail engine (CLI/MCP)
+- [**mouselens**](https://github.com/MouseCastle/mouselens): IDE inline compiler, profiler & Before/After optimization lens (VS Code / Cursor + CLI)
 
 ## License
 MIT — see [LICENSE](./LICENSE).
